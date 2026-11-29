@@ -242,11 +242,14 @@ export default function App() {
   const [stockGlanceFlavourFilter, setStockGlanceFlavourFilter] = useState('ALL');
   const [stockGlanceItemTypeFilter, setStockGlanceItemTypeFilter] = useState('ALL');
   const [stockUpdateSearchQuery, setStockUpdateSearchQuery] = useState('');
-  const [lowStockThreshold, setLowStockThreshold] = useState(2);
   const [menuEditorSearchQuery, setMenuEditorSearchQuery] = useState('');
+  const [menuEditorCategoryFilter, setMenuEditorCategoryFilter] = useState('ALL');
+  const [menuEditorSubcategoryFilter, setMenuEditorSubcategoryFilter] = useState('ALL');
+  const [menuEditorItemFilter, setMenuEditorItemFilter] = useState('ALL');
   const [menuItemDrafts, setMenuItemDrafts] = useState({});
   const [savingMenuCategoryIds, setSavingMenuCategoryIds] = useState(() => new Set());
   const [stockDrafts, setStockDrafts] = useState({});
+  const [stockUpdatePreview, setStockUpdatePreview] = useState(null);
   const handleMenuItemDraftChange = useCallback((itemId, draft) => {
     setMenuItemDrafts((current) => {
       if (draft == null) {
@@ -287,7 +290,7 @@ export default function App() {
   // Sales POS Orders State (Accept Order + Advance Billing + Due Billing on Order Date)
   const [orders, setOrders] = useState(() => loadFallbackOrders());
   const [isOrdersTableAvailable, setIsOrdersTableAvailable] = useState(false);
-  const [orderDueViewMode, setOrderDueViewMode] = useState('due');
+  const [dueOrdersDate, setDueOrdersDate] = useState(() => getLocalDateStr());
   const [orderTypeInput, setOrderTypeInput] = useState('Regular');
   const [orderCustomerNameInput, setOrderCustomerNameInput] = useState('');
   const [orderContactPhoneInput, setOrderContactPhoneInput] = useState('');
@@ -323,6 +326,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState('ALL');
   const [selectedSubcategoryFilter, setSelectedSubcategoryFilter] = useState('ALL');
+  const [selectedPosItemTypeFilter, setSelectedPosItemTypeFilter] = useState('ALL');
   const [latestGeneratedBill, setLatestGeneratedBill] = useState(null);
 
   // Admin Shared Catalog Form States
@@ -437,9 +441,6 @@ export default function App() {
           : 'shop_stocks?select=*';
       const shopStocksPromise = supabase.request(shopStocksPath).catch(() => null);
       const isCurrentUserShopAdmin = currentLoggedInUser?.role === 'shop-admin';
-      if (isCurrentUserShopAdmin) {
-        shopsPromise.then((data) => setShops(data || []));
-      }
       const shopCategoryExpensesPromise = supabase
         .request('shop_category_expenses?select=*')
         .catch(() => null);
@@ -455,13 +456,13 @@ export default function App() {
       const [catsData, itemsData, shopsData, shopStocksData] = await Promise.all([
         categoriesPromise,
         itemsPromise,
-        isCurrentUserShopAdmin ? Promise.resolve(null) : shopsPromise,
+        shopsPromise,
         shopStocksPromise
       ]);
       setCategories(catsData || []);
       setItems(itemsData || []);
-      setShops(shopsData || []);
-      setShopStocks(shopStocksData || []);
+      if (shopsData !== null) setShops(shopsData);
+      if (shopStocksData !== null) setShopStocks(shopStocksData);
       setIsLiveSupabase(true);
 
       if (!itemsData || itemsData.length === 0) {
@@ -755,6 +756,7 @@ export default function App() {
   const isSuperAdmin = currentLoggedInUser?.role === 'superadmin';
   const isAdmin = isSuperAdmin || currentLoggedInUser?.role === 'admin';
   const isShopAdmin = currentLoggedInUser?.role === 'shop-admin';
+  const canSetShopStock = isAdmin || isShopAdmin;
   const currentActiveShop = useMemo(
     () => shops.find((s) => s.id === activeShopId) || null,
     [shops, activeShopId]
@@ -1375,8 +1377,17 @@ export default function App() {
 
   const handleBatchUpdateShopStock = async (updates, draftTarget = 'stock', batchKey = 'default') => {
     if (!updates || updates.length === 0 || updatingBatchKey) return;
-    if (!isAdmin && updates.some((update) => update.replace)) {
-      showToast('Only an Admin can replace stock counts.', 'error');
+    if (!canSetShopStock) {
+      showToast('You do not have permission to update shop stock.', 'error');
+      return;
+    }
+    if (
+      isShopAdmin &&
+      updates.some(
+        (update) => String(update.shopId) !== String(currentLoggedInUser?.shop_id)
+      )
+    ) {
+      showToast('You can only update stock for your assigned shop.', 'error');
       return;
     }
 
@@ -1476,6 +1487,17 @@ export default function App() {
       });
   }, [items, shopStocks, activeShopId]);
 
+  const reservedStockByItemId = useMemo(() => {
+    const reserved = new Map();
+    cart.forEach((entry) => {
+      reserved.set(
+        entry.item.id,
+        (reserved.get(entry.item.id) || 0) + entry.quantity
+      );
+    });
+    return reserved;
+  }, [cart]);
+
   const addToCart = (item) => {
     if (shops.length > 0 && !activeShopId) {
       showToast('Please select a Shop Sales Profile first.', 'error');
@@ -1485,17 +1507,16 @@ export default function App() {
       showToast(`"${item.name}" is out of stock in this shop!`, 'error');
       return;
     }
+    const availableStock = item.stock - (reservedStockByItemId.get(item.id) || 0);
+    if (availableStock <= 0) {
+      showToast(`All available stock of "${item.name}" is already in this bill.`, 'error');
+      return;
+    }
     setCart((prev) => {
       const existing = prev.find((c) => c.item.id === item.id);
-      if (existing) {
-        if (existing.quantity + 1 > item.stock) {
-          showToast(`Only ${item.stock} units of "${item.name}" available in this shop.`, 'error');
-          return prev;
-        }
-        return prev.map((c) =>
-          c.item.id === item.id ? { ...c, quantity: c.quantity + 1 } : c
-        );
-      }
+      if (existing) return prev.map((c) =>
+        c.item.id === item.id ? { ...c, quantity: c.quantity + 1 } : c
+      );
       return [...prev, { item, quantity: 1 }];
     });
   };
@@ -1535,7 +1556,7 @@ export default function App() {
   };
 
   const removeFromCart = (itemId) => {
-    setCart((prev) => prev.filter((c) => c.item.id !== itemId));
+    setCart((prev) => prev.filter((entry) => entry.item.id !== itemId));
   };
 
   const cartSubtotal = useMemo(
@@ -1571,16 +1592,24 @@ export default function App() {
   const handleGenerateBill = async () => {
     if (cart.length === 0 || isGeneratingBill) return;
 
-    const unavailableCartItem = cart.find(({ item }) => {
-      const currentItem = items.find((catalogItem) => catalogItem.id === item.id) || item;
-      return (
-        !isItemDisplayed(currentItem) ||
-        !isItemAvailableAtShop(currentItem, activeShopId)
-      );
+    const unavailableCartEntry = cart.find((entry) => {
+      const currentItem = items.find((catalogItem) => catalogItem.id === entry.item.id) || entry.item;
+      return !isItemDisplayed(currentItem) || !isItemAvailableAtShop(currentItem, activeShopId);
     });
-    if (unavailableCartItem) {
+    if (unavailableCartEntry) {
+      showToast(`"${unavailableCartEntry.item.name}" is hidden or unavailable for the selected shop.`, 'error');
+      return;
+    }
+
+    const stockDeductions = new Map(cart.map((entry) => [entry.item.id, entry.quantity]));
+    const insufficientStock = Array.from(stockDeductions.entries()).find(([itemId, quantity]) => {
+      const currentItem = shopCatalogItems.find((item) => item.id === itemId);
+      return !currentItem || Number(currentItem.stock) < quantity;
+    });
+    if (insufficientStock) {
+      const currentItem = shopCatalogItems.find((item) => item.id === insufficientStock[0]);
       showToast(
-        `"${unavailableCartItem.item.name}" is hidden or unavailable for the selected shop.`,
+        `Not enough stock for "${currentItem?.name || 'a selected item'}". Update the cart and try again.`,
         'error'
       );
       return;
@@ -1661,44 +1690,35 @@ export default function App() {
           )
         });
 
-        if (targetShopId) {
-          await Promise.all(
-            cart.map((entry) => {
-              const alloc = shopStocks.find(
-                (ss) => ss.shop_id === targetShopId && ss.item_id === entry.item.id
-              );
-              const nextQty = Math.max(0, (alloc ? Number(alloc.stock) : entry.item.stock) - entry.quantity);
-              if (alloc) {
-                return supabase.request(`shop_stocks?id=eq.${alloc.id}`, {
-                  method: 'PATCH',
-                  body: JSON.stringify({
-                    stock: nextQty,
-                    updated_at: timestamp
-                  })
-                });
-              }
-              return supabase.request(`items?id=eq.${entry.item.id}`, {
+        await Promise.all(
+          Array.from(stockDeductions.entries()).map(([itemId, quantity]) => {
+            const catalogItem = items.find((item) => item.id === itemId);
+            if (!catalogItem) {
+              throw new Error(`Catalog item ${itemId} was not found for stock deduction.`);
+            }
+            const allocation = targetShopId
+              ? shopStocks.find(
+                  (stock) => stock.shop_id === targetShopId && stock.item_id === itemId
+                )
+              : null;
+            if (allocation) {
+              return supabase.request(`shop_stocks?id=eq.${allocation.id}`, {
                 method: 'PATCH',
                 body: JSON.stringify({
-                  stock: Math.max(0, entry.item.stock - entry.quantity),
+                  stock: Math.max(0, Number(allocation.stock) - quantity),
                   updated_at: timestamp
                 })
               });
-            })
-          );
-        } else {
-          await Promise.all(
-            cart.map((entry) =>
-              supabase.request(`items?id=eq.${entry.item.id}`, {
-                method: 'PATCH',
-                body: JSON.stringify({
-                  stock: Math.max(0, entry.item.stock - entry.quantity),
-                  updated_at: timestamp
-                })
+            }
+            return supabase.request(`items?id=eq.${itemId}`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                stock: Math.max(0, Number(catalogItem.stock) - quantity),
+                updated_at: timestamp
               })
-            )
-          );
-        }
+            });
+          })
+        );
 
         await syncFromSupabase(true);
         setLatestGeneratedBill({
@@ -1728,16 +1748,19 @@ export default function App() {
         if (targetShopId) {
           setShopStocks((prev) =>
             prev.map((ss) => {
-              if (ss.shop_id !== targetShopId) return ss;
-              const sold = cart.find((c) => c.item.id === ss.item_id);
-              return sold ? { ...ss, stock: Math.max(0, ss.stock - sold.quantity) } : ss;
+              const quantity = ss.shop_id === targetShopId ? stockDeductions.get(ss.item_id) : 0;
+              return quantity
+                ? { ...ss, stock: Math.max(0, Number(ss.stock) - quantity) }
+                : ss;
             })
           );
         } else {
           setItems((prevItems) =>
             prevItems.map((it) => {
-              const sold = cart.find((c) => c.item.id === it.id);
-              return sold ? { ...it, stock: Math.max(0, it.stock - sold.quantity) } : it;
+              const quantity = stockDeductions.get(it.id);
+              return quantity
+                ? { ...it, stock: Math.max(0, Number(it.stock) - quantity) }
+                : it;
             })
           );
         }
@@ -2372,7 +2395,7 @@ export default function App() {
     }
   };
 
-  // Shop-scoped pending orders split into Due Today / Overdue vs Upcoming, plus Settled
+  // Shop-scoped pending orders for today's sales-staff view and the date-filtered admin view
   const shopOrdersSummary = useMemo(() => {
     const todayStr = getLocalDateStr();
     const shopScoped = orders.filter((o) => {
@@ -2386,31 +2409,37 @@ export default function App() {
       (o) => o.status !== 'Settled' && Number(o.balance_due) > 0
     );
 
-    const dueTodayOrOverdue = scopedPending
-      .filter((o) => (o.order_date || '') <= todayStr)
-      .sort((a, b) => (a.order_date || '').localeCompare(b.order_date || ''));
-
-    const upcoming = scopedPending
-      .filter((o) => (o.order_date || '') > todayStr)
-      .sort((a, b) => (a.order_date || '').localeCompare(b.order_date || ''));
-
-    const settled = shopScoped
-      .filter((o) => o.status === 'Settled' || Number(o.balance_due) <= 0)
-      .sort((a, b) =>
-        (b.settled_at || b.created_at || '').localeCompare(a.settled_at || a.created_at || '')
-      );
+    const dueToday = scopedPending
+      .filter((o) => o.order_date === todayStr)
+      .sort((a, b) => (a.order_time || '99:99').localeCompare(b.order_time || '99:99'));
 
     return {
       todayStr,
-      dueTodayOrOverdue,
-      upcoming,
-      settled,
-      totalDueTodayAmount: dueTodayOrOverdue.reduce(
+      shopScoped,
+      dueToday,
+      totalDueTodayAmount: dueToday.reduce(
         (sum, o) => sum + (Number(o.balance_due) || 0),
         0
       )
     };
   }, [orders, activeShopId]);
+
+  const canSelectDueOrderDate = isAdmin || isShopAdmin;
+  const dueOrdersForView = useMemo(() => {
+    const matchingOrders = canSelectDueOrderDate
+      ? shopOrdersSummary.shopScoped.filter((order) => order.order_date === dueOrdersDate)
+      : shopOrdersSummary.dueToday;
+    return [...matchingOrders].sort((a, b) =>
+      (a.order_time || '99:99').localeCompare(b.order_time || '99:99')
+    );
+  }, [canSelectDueOrderDate, shopOrdersSummary, dueOrdersDate]);
+  const dueOrdersForViewPending = dueOrdersForView.filter(
+    (order) => order.status !== 'Settled' && Number(order.balance_due) > 0
+  );
+  const dueOrdersForViewOutstanding = dueOrdersForViewPending.reduce(
+    (sum, order) => sum + (Number(order.balance_due) || 0),
+    0
+  );
 
   // Admin Orders Dashboard Data (Scheduled Cakes for Selected Delivery Date + Flavor/Size Breakdown)
   const adminOrdersDashboardData = useMemo(() => {
@@ -3273,7 +3302,7 @@ export default function App() {
 
   // Unified Stock Management Data (Merges Stock Alerts + Stock Update + Current Stock at a Glance)
   const unifiedStockData = useMemo(() => {
-    const threshold = Math.max(1, parseInt(lowStockThreshold, 10) || 5);
+    const threshold = 2;
     const displayedItems = items.filter(isItemDisplayed);
     const allAccessibleShops = isShopAdmin
       ? shops.filter((s) => s.id === currentLoggedInUser?.shop_id)
@@ -3571,7 +3600,6 @@ export default function App() {
     isAdmin,
     isShopAdmin,
     currentLoggedInUser,
-    lowStockThreshold,
     stockAlertStatusFilter,
     stockUpdateShopFilter,
     stockUpdateCategoryFilter,
@@ -3681,6 +3709,87 @@ export default function App() {
           (category) => String(category.id) === String(printReportCategoryFilter)
         )?.name || 'Selected category';
 
+  const menuEditorAvailableSubcategories = useMemo(
+    () =>
+      subcategories.filter(
+        (subcategory) =>
+          menuEditorCategoryFilter === 'ALL' ||
+          String(subcategory.category_id) === String(menuEditorCategoryFilter)
+      ),
+    [subcategories, menuEditorCategoryFilter]
+  );
+  const menuEditorHasGeneralItems = useMemo(
+    () =>
+      items.some((item) => {
+        if (
+          menuEditorCategoryFilter !== 'ALL' &&
+          String(item.category_id) !== String(menuEditorCategoryFilter)
+        ) {
+          return false;
+        }
+        const subcategory = subcategories.find(
+          (entry) => String(entry.id) === String(item.subcategory_id)
+        );
+        return (
+          !item.subcategory_id ||
+          !subcategory ||
+          String(subcategory.category_id) !== String(item.category_id)
+        );
+      }),
+    [items, subcategories, menuEditorCategoryFilter]
+  );
+  const menuEditorAvailableItems = useMemo(
+    () =>
+      items
+        .filter((item) => {
+          if (
+            menuEditorCategoryFilter !== 'ALL' &&
+            String(item.category_id) !== String(menuEditorCategoryFilter)
+          ) {
+            return false;
+          }
+          if (menuEditorSubcategoryFilter === 'ALL') return true;
+          const subcategory = subcategories.find(
+            (entry) => String(entry.id) === String(item.subcategory_id)
+          );
+          if (menuEditorSubcategoryFilter === 'GENERAL') {
+            return (
+              !item.subcategory_id ||
+              !subcategory ||
+              String(subcategory.category_id) !== String(item.category_id)
+            );
+          }
+          return String(item.subcategory_id) === menuEditorSubcategoryFilter;
+        })
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [items, subcategories, menuEditorCategoryFilter, menuEditorSubcategoryFilter]
+  );
+
+  useEffect(() => {
+    const subcategoryFilterIsValid =
+      menuEditorSubcategoryFilter === 'ALL' ||
+      (menuEditorSubcategoryFilter === 'GENERAL'
+        ? menuEditorHasGeneralItems
+        : menuEditorAvailableSubcategories.some(
+            (subcategory) => String(subcategory.id) === menuEditorSubcategoryFilter
+          ));
+    if (!subcategoryFilterIsValid) {
+      setMenuEditorSubcategoryFilter('ALL');
+      setMenuEditorItemFilter('ALL');
+    } else if (
+      menuEditorItemFilter !== 'ALL' &&
+      !menuEditorAvailableItems.some((item) => String(item.id) === menuEditorItemFilter)
+    ) {
+      setMenuEditorItemFilter('ALL');
+    }
+  }, [
+    menuEditorSubcategoryFilter,
+    menuEditorHasGeneralItems,
+    menuEditorAvailableSubcategories,
+    menuEditorItemFilter,
+    menuEditorAvailableItems
+  ]);
+
   // Distinct in-stock Categories for Sales POS filter bar
   const distinctInStockPosCategories = useMemo(() => {
     const seen = new Set();
@@ -3716,6 +3825,47 @@ export default function App() {
     });
   }, [subcategories, selectedCategoryFilter, shopCatalogItems]);
 
+  const activePosHasGeneralItems = useMemo(
+    () =>
+      selectedCategoryFilter !== 'ALL' &&
+      shopCatalogItems.some((item) => {
+        if (
+          item.category_id !== selectedCategoryFilter ||
+          Number(item.stock) <= 0
+        ) {
+          return false;
+        }
+        const subcategory = subcategories.find(
+          (entry) => String(entry.id) === String(item.subcategory_id)
+        );
+        return (
+          !item.subcategory_id ||
+          !subcategory ||
+          String(subcategory.category_id) !== String(item.category_id)
+        );
+      }),
+    [shopCatalogItems, subcategories, selectedCategoryFilter]
+  );
+
+  const activePosItemTypes = useMemo(() => {
+    const itemTypes = new Map();
+    shopCatalogItems.forEach((item) => {
+      if (Number(item.stock) <= 0) return;
+      if (selectedCategoryFilter !== 'ALL' && item.category_id !== selectedCategoryFilter) return;
+
+      const name = (item.name || '').trim();
+      const key = name.toLowerCase();
+      if (!key) return;
+      const existing = itemTypes.get(key);
+      if (existing) {
+        existing.stock += Number(item.stock) || 0;
+      } else {
+        itemTypes.set(key, { name, stock: Number(item.stock) || 0 });
+      }
+    });
+    return Array.from(itemTypes.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [shopCatalogItems, selectedCategoryFilter]);
+
   // Reset POS category/subcategory filter if all items in that selection sell out
   useEffect(() => {
     if (
@@ -3724,17 +3874,36 @@ export default function App() {
     ) {
       setSelectedCategoryFilter('ALL');
       setSelectedSubcategoryFilter('ALL');
+      setSelectedPosItemTypeFilter('ALL');
+    } else if (
+      selectedSubcategoryFilter === 'GENERAL' &&
+      !activePosHasGeneralItems
+    ) {
+      setSelectedSubcategoryFilter('ALL');
+      setSelectedPosItemTypeFilter('ALL');
     } else if (
       selectedSubcategoryFilter !== 'ALL' &&
+      selectedSubcategoryFilter !== 'GENERAL' &&
       !activePosSubcategories.some((sc) => sc.id === selectedSubcategoryFilter)
     ) {
       setSelectedSubcategoryFilter('ALL');
+      setSelectedPosItemTypeFilter('ALL');
+    } else if (
+      selectedPosItemTypeFilter !== 'ALL' &&
+      !activePosItemTypes.some(
+        (itemType) => itemType.name.toLowerCase() === selectedPosItemTypeFilter.toLowerCase()
+      )
+    ) {
+      setSelectedPosItemTypeFilter('ALL');
     }
   }, [
     distinctInStockPosCategories,
     activePosSubcategories,
+    activePosHasGeneralItems,
+    activePosItemTypes,
     selectedCategoryFilter,
-    selectedSubcategoryFilter
+    selectedSubcategoryFilter,
+    selectedPosItemTypeFilter
   ]);
 
   // Filtered IN-STOCK items only for Sales POS grid & search
@@ -3744,38 +3913,32 @@ export default function App() {
       if (Number(it.stock) <= 0) return false;
       const matchesCat =
         selectedCategoryFilter === 'ALL' || it.category_id === selectedCategoryFilter;
+      const itemSubcategory = subcategories.find(
+        (subcategory) => String(subcategory.id) === String(it.subcategory_id)
+      );
       const matchesSubcat =
-        selectedSubcategoryFilter === 'ALL' || it.subcategory_id === selectedSubcategoryFilter;
-      const subcatName =
-        subcategories.find((sc) => sc.id === it.subcategory_id)?.name.toLowerCase() || '';
+        selectedSubcategoryFilter === 'ALL' ||
+        (selectedSubcategoryFilter === 'GENERAL'
+          ? !it.subcategory_id ||
+            !itemSubcategory ||
+            String(itemSubcategory.category_id) !== String(it.category_id)
+          : it.subcategory_id === selectedSubcategoryFilter);
+      const matchesItemType =
+        selectedPosItemTypeFilter === 'ALL' ||
+        (it.name || '').trim().toLowerCase() === selectedPosItemTypeFilter.toLowerCase();
+      const subcatName = itemSubcategory?.name.toLowerCase() || '';
       const matchesSearch =
         !q || it.name.toLowerCase().includes(q) || subcatName.includes(q);
-      return matchesCat && matchesSubcat && matchesSearch;
+      return matchesCat && matchesSubcat && matchesItemType && matchesSearch;
     });
   }, [
     shopCatalogItems,
     subcategories,
     selectedCategoryFilter,
     selectedSubcategoryFilter,
+    selectedPosItemTypeFilter,
     searchQuery
   ]);
-
-  // Aggregate in-stock counts by item type name for the selected category/flavour in POS
-  const aggregatedPosTypeCounts = useMemo(() => {
-    const map = new Map();
-    visiblePosItems.forEach((it) => {
-      const displayName = (it.name || '').trim();
-      const key = displayName.toLowerCase();
-      if (!key) return;
-      const existing = map.get(key);
-      if (existing) {
-        existing.stock += Number(it.stock) || 0;
-      } else {
-        map.set(key, { name: displayName, stock: Number(it.stock) || 0 });
-      }
-    });
-    return Array.from(map.values());
-  }, [visiblePosItems]);
 
   // Distinct filters + Date Picker for Dedicated Generated Bills Tab
   const visibleLedgerBills = useMemo(() => {
@@ -4099,11 +4262,11 @@ export default function App() {
                   <p className="text-xs sm:text-sm font-bold text-purple-950">
                     Active Shop: {currentActiveShop?.name || 'Main Store'}
                   </p>
-                  {shopOrdersSummary.dueTodayOrOverdue.length > 0 && (
+                  {shopOrdersSummary.dueToday.length > 0 && (
                     <p className="text-[11px] font-semibold text-amber-700 flex items-center gap-1 mt-0.5">
                       <Clock className="w-3 h-3" />
-                      {shopOrdersSummary.dueTodayOrOverdue.length} due{' '}
-                      {shopOrdersSummary.dueTodayOrOverdue.length === 1 ? 'order' : 'orders'} (₹
+                      {shopOrdersSummary.dueToday.length} due today{' '}
+                      {shopOrdersSummary.dueToday.length === 1 ? 'order' : 'orders'} (₹
                       {shopOrdersSummary.totalDueTodayAmount.toFixed(2)})
                     </p>
                   )}
@@ -4130,20 +4293,17 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => {
-                    setOrderDueViewMode('due');
-                    setActiveRole('orders');
-                  }}
+                  onClick={() => setActiveRole('orders')}
                   className={`inline-flex min-h-10 items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
-                    shopOrdersSummary.dueTodayOrOverdue.length > 0
+                    shopOrdersSummary.dueToday.length > 0
                       ? 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
                       : 'bg-[#FAF8F5] hover:bg-purple-50 text-purple-900 border-purple-200'
                   }`}
                 >
                   <Receipt className="w-3.5 h-3.5" />
                   <span>
-                    Due ({shopOrdersSummary.dueTodayOrOverdue.length})
-                    {shopOrdersSummary.dueTodayOrOverdue.length > 0
+                    Due Today ({shopOrdersSummary.dueToday.length})
+                    {shopOrdersSummary.dueToday.length > 0
                       ? ` • ₹${shopOrdersSummary.totalDueTodayAmount.toFixed(2)}`
                       : ''}
                   </span>
@@ -4162,8 +4322,8 @@ export default function App() {
 
             {/* Search, Distinct Category & Distinct Sub-Category Filter Bar */}
             <div className="bg-white border border-purple-100 shadow-xs rounded-2xl p-4 space-y-3">
-              <div className="flex flex-col sm:flex-row gap-3">
-                <div className="relative flex-1">
+              <div className="flex flex-col gap-3">
+                <div className="relative w-full">
                   <Search className="w-4 h-4 text-purple-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
@@ -4184,6 +4344,7 @@ export default function App() {
                         visiblePosItems.slice(0, 8).map((item) => {
                           const cat = categories.find((c) => c.id === item.category_id);
                           const subcat = subcategories.find((sc) => sc.id === item.subcategory_id);
+                          const availableStock = item.stock;
                           return (
                             <button
                               key={`search-${item.id}`}
@@ -4206,7 +4367,7 @@ export default function App() {
                                     {cat?.name || 'General'}
                                     {subcat ? ` • ${subcat.name}` : ''} •{' '}
                                     <span className="text-purple-700 font-semibold">
-                                      {item.stock} left
+                                      {availableStock} left
                                     </span>
                                   </p>
                                 </div>
@@ -4233,6 +4394,7 @@ export default function App() {
                     onClick={() => {
                       setSelectedCategoryFilter('ALL');
                       setSelectedSubcategoryFilter('ALL');
+                      setSelectedPosItemTypeFilter('ALL');
                     }}
                     className={`min-h-11 shrink-0 px-3.5 py-2 rounded-xl text-sm font-medium whitespace-nowrap transition-colors ${
                       selectedCategoryFilter === 'ALL'
@@ -4252,6 +4414,7 @@ export default function App() {
                         onClick={() => {
                           setSelectedCategoryFilter(cat.id);
                           setSelectedSubcategoryFilter('ALL');
+                          setSelectedPosItemTypeFilter('ALL');
                         }}
                         className={`min-h-11 shrink-0 px-3.5 py-2 rounded-xl text-sm font-medium whitespace-nowrap transition-colors ${
                           selectedCategoryFilter === cat.id
@@ -4267,13 +4430,16 @@ export default function App() {
               </div>
 
               {/* Distinct Flavour / Item Filter Row */}
-              {activePosSubcategories.length > 0 && (
-                <div role="group" aria-label="Filter products by flavour" className="flex min-w-0 flex-nowrap items-center gap-2 overflow-x-auto overscroll-x-contain pt-2.5 pb-1 border-t border-purple-50 sm:flex-wrap sm:overflow-visible">
+              {(activePosSubcategories.length > 0 || activePosHasGeneralItems) && (
+                <div role="group" aria-label="Filter products by subcategory" className="flex min-w-0 flex-nowrap items-center gap-2 overflow-x-auto overscroll-x-contain pt-2.5 pb-1 border-t border-purple-50 sm:flex-wrap sm:overflow-visible">
                   <span className="shrink-0 text-xs font-semibold text-slate-500 mr-1">
-                    Flavours / Items:
+                    Subcategories:
                   </span>
                   <button
-                    onClick={() => setSelectedSubcategoryFilter('ALL')}
+                    onClick={() => {
+                      setSelectedSubcategoryFilter('ALL');
+                      setSelectedPosItemTypeFilter('ALL');
+                    }}
                     className={`min-h-10 shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                       selectedSubcategoryFilter === 'ALL'
                         ? 'bg-purple-100 text-purple-900 border border-purple-300'
@@ -4294,7 +4460,10 @@ export default function App() {
                     return (
                       <button
                         key={sc.id}
-                        onClick={() => setSelectedSubcategoryFilter(sc.id)}
+                        onClick={() => {
+                          setSelectedSubcategoryFilter(sc.id);
+                          setSelectedPosItemTypeFilter('ALL');
+                        }}
                         className={`min-h-10 shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                           selectedSubcategoryFilter === sc.id
                             ? 'bg-purple-100 text-purple-900 border border-purple-300'
@@ -4305,29 +4474,77 @@ export default function App() {
                       </button>
                     );
                   })}
+                  {activePosHasGeneralItems && (
+                    <button
+                      onClick={() => {
+                        setSelectedSubcategoryFilter('GENERAL');
+                        setSelectedPosItemTypeFilter('ALL');
+                      }}
+                      className={`min-h-10 shrink-0 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                        selectedSubcategoryFilter === 'GENERAL'
+                          ? 'bg-purple-100 text-purple-900 border border-purple-300'
+                          : 'bg-[#FAF8F5] text-slate-600 hover:text-purple-900'
+                      }`}
+                    >
+                      General / None (
+                      {shopCatalogItems
+                        .filter((item) => {
+                          if (
+                            item.category_id !== selectedCategoryFilter ||
+                            Number(item.stock) <= 0
+                          ) {
+                            return false;
+                          }
+                          const subcategory = subcategories.find(
+                            (entry) => String(entry.id) === String(item.subcategory_id)
+                          );
+                          return (
+                            !item.subcategory_id ||
+                            !subcategory ||
+                            String(subcategory.category_id) !== String(item.category_id)
+                          );
+                        })
+                        .reduce((sum, item) => sum + (Number(item.stock) || 0), 0)}
+                      )
+                    </button>
+                  )}
                 </div>
               )}
 
-              {/* Category -> Flavour -> Type Live Product Count Summary Strip */}
-              {selectedCategoryFilter !== 'ALL' && aggregatedPosTypeCounts.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2 pt-2.5 border-t border-purple-50 text-xs">
-                  <span className="font-semibold text-purple-900">
-                    {categories.find((c) => c.id === selectedCategoryFilter)?.name}
-                    {selectedSubcategoryFilter !== 'ALL'
-                      ? ` → ${subcategories.find((s) => s.id === selectedSubcategoryFilter)?.name}`
-                      : ''}{' '}
-                    :
+              {selectedCategoryFilter !== 'ALL' && activePosItemTypes.length > 0 && (
+                <div role="group" aria-label="Filter products by item type" className="flex min-w-0 flex-nowrap items-center gap-2 overflow-x-auto overscroll-x-contain pt-2.5 pb-1 border-t border-purple-50 sm:flex-wrap sm:overflow-visible">
+                  <span className="shrink-0 text-xs font-semibold text-slate-500 mr-1">
+                    {categories.find((category) => category.id === selectedCategoryFilter)?.name}:
                   </span>
-                  {aggregatedPosTypeCounts.map((typeGroup) => (
-                    <span
-                      key={typeGroup.name}
-                      className="px-2.5 py-0.5 rounded-md font-semibold border bg-purple-50 border-purple-200 text-purple-900"
+                  <button
+                    onClick={() => setSelectedPosItemTypeFilter('ALL')}
+                    className={`min-h-8 shrink-0 px-2 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                      selectedPosItemTypeFilter === 'ALL'
+                        ? 'bg-purple-100 text-purple-900 border border-purple-300'
+                        : 'bg-[#FAF8F5] text-slate-600 hover:text-purple-900'
+                    }`}
+                  >
+                    All
+                  </button>
+                  {activePosItemTypes.map((itemType) => (
+                    <button
+                      key={itemType.name.toLowerCase()}
+                      onClick={() => {
+                        setSelectedSubcategoryFilter('ALL');
+                        setSelectedPosItemTypeFilter(itemType.name);
+                      }}
+                      className={`min-h-8 shrink-0 px-2 py-1 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                        selectedPosItemTypeFilter.toLowerCase() === itemType.name.toLowerCase()
+                          ? 'bg-purple-100 text-purple-900 border border-purple-300'
+                          : 'bg-[#FAF8F5] text-slate-600 hover:text-purple-900'
+                      }`}
                     >
-                      {typeGroup.name} ({typeGroup.stock})
-                    </span>
+                      {itemType.name} ({itemType.stock})
+                    </button>
                   ))}
-                  <span className="px-2.5 py-0.5 rounded-md font-bold bg-purple-700 text-white">
-                    Total ({aggregatedPosTypeCounts.reduce((sum, tg) => sum + tg.stock, 0)})
+                  <span className="shrink-0 rounded-md bg-purple-700 px-2 py-0.5 text-[11px] font-bold text-white">
+                    Total (
+                    {activePosItemTypes.reduce((sum, itemType) => sum + itemType.stock, 0)})
                   </span>
                 </div>
               )}
@@ -4348,6 +4565,7 @@ export default function App() {
                   const cat = categories.find((c) => c.id === item.category_id);
                   const subcat = subcategories.find((sc) => sc.id === item.subcategory_id);
                   const inCart = cart.find((c) => c.item.id === item.id);
+                  const availableStock = item.stock;
 
                   return (
                     <div
@@ -4363,12 +4581,12 @@ export default function App() {
                             </span>
                             <span
                               className={`text-[10px] sm:text-xs font-bold px-1.5 sm:px-2 py-0.5 rounded-full shrink-0 ${
-                                item.stock <= 5
+                                availableStock <= 5
                                   ? 'bg-amber-100 text-amber-800'
                                   : 'bg-purple-100 text-purple-800'
                               }`}
                             >
-                              {item.stock} left
+                              {availableStock} left
                             </span>
                           </div>
                           <h3
@@ -4427,7 +4645,7 @@ export default function App() {
                   <div>
                     <h2 className="font-bold text-purple-950 text-base">Current Bill Cart</h2>
                     <p className="text-xs text-slate-500">
-                      {cart.reduce((s, c) => s + c.quantity, 0)} items selected
+                      {cart.reduce((sum, entry) => sum + entry.quantity, 0)} items selected
                     </p>
                   </div>
                 </div>
@@ -5365,10 +5583,22 @@ export default function App() {
                     Due Bills & Orders
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    {shopOrdersSummary.dueTodayOrOverdue.length > 0 ? (
+                    {canSelectDueOrderDate ? (
+                      <>
+                        <strong className="text-purple-900">
+                          {dueOrdersForView.length} orders
+                        </strong>{' '}
+                        for {formatLongDate(dueOrdersDate)} (including settled and upcoming).
+                        {dueOrdersForViewPending.length > 0 && (
+                          <>
+                            {' '}Outstanding: ₹{dueOrdersForViewOutstanding.toFixed(2)}
+                          </>
+                        )}
+                      </>
+                    ) : shopOrdersSummary.dueToday.length > 0 ? (
                       <>
                         <strong className="text-amber-700">
-                          {shopOrdersSummary.dueTodayOrOverdue.length} due today/overdue
+                          {shopOrdersSummary.dueToday.length} due today
                         </strong>{' '}
                         (₹{shopOrdersSummary.totalDueTodayAmount.toFixed(2)})
                       </>
@@ -5378,46 +5608,45 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="inline-flex bg-[#FAF8F5] p-0.5 rounded-xl border border-purple-200">
-                  {[
-                    {
-                      id: 'due',
-                      label: `Due Today (${shopOrdersSummary.dueTodayOrOverdue.length})`
-                    },
-                    {
-                      id: 'upcoming',
-                      label: `Upcoming (${shopOrdersSummary.upcoming.length})`
-                    },
-                    {
-                      id: 'settled',
-                      label: `Settled (${shopOrdersSummary.settled.length})`
-                    }
-                  ].map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setOrderDueViewMode(tab.id)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                        orderDueViewMode === tab.id
-                          ? 'bg-purple-700 text-white'
-                          : 'text-slate-600 hover:text-purple-900'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
+                {canSelectDueOrderDate && (
+                  <label className="inline-flex items-center gap-2 rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2">
+                    <Calendar className="h-3.5 w-3.5 text-purple-600" />
+                    <span className="sr-only">Orders due date</span>
+                    <input
+                      type="date"
+                      aria-label="Orders due date"
+                      value={dueOrdersDate}
+                      onChange={(event) => setDueOrdersDate(event.target.value)}
+                      className="min-w-0 bg-transparent text-xs font-semibold text-purple-950 focus:outline-none"
+                    />
+                  </label>
+                )}
               </div>
 
-              {orderDueViewMode === 'settled' ? (
-                shopOrdersSummary.settled.length === 0 ? (
-                  <div className="text-center py-10 bg-[#FAF8F5] rounded-xl border border-dashed border-purple-200">
-                    <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto mb-2" />
-                    <p className="text-sm font-medium text-slate-600">No settled orders yet.</p>
-                  </div>
-                ) : (
-                  <div className="space-y-2.5 max-h-[600px] overflow-y-auto pr-1">
-                    {shopOrdersSummary.settled.map((order) => (
+              {dueOrdersForView.length === 0 ? (
+                <div className="text-center py-10 bg-[#FAF8F5] rounded-xl border border-dashed border-purple-200">
+                  <Clock className="w-8 h-8 text-purple-300 mx-auto mb-2" />
+                  <p className="text-sm font-medium text-slate-600">
+                    {canSelectDueOrderDate
+                      ? `No orders scheduled for ${formatLongDate(dueOrdersDate)}.`
+                      : 'No orders due today for this shop.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3 max-h-[600px] overflow-y-auto pr-1">
+                  {dueOrdersForView.map((order) => {
+                    if (order.status !== 'Settled' && Number(order.balance_due) > 0) {
+                      return (
+                        <DueOrderBillRow
+                          key={order.id}
+                          order={order}
+                          todayStr={shopOrdersSummary.todayStr}
+                          onSettle={handleSettleOrderDue}
+                        />
+                      );
+                    }
+
+                    return (
                       <div
                         key={order.id}
                         className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3.5 flex flex-wrap items-center justify-between gap-3"
@@ -5432,8 +5661,10 @@ export default function App() {
                             </span>
                           </div>
                           <p className="text-xs text-slate-600 mt-1">
-                            {order.cake_flavor ? `${order.cake_flavor} • ${order.cake_size || ''}` : order.order_ref} • Order Date:{' '}
-                            <strong className="text-slate-800">{order.order_date}</strong>
+                            {order.cake_flavor
+                              ? `${order.cake_flavor} • ${order.cake_size || ''}`
+                              : order.order_ref}{' '}
+                            • Order Date: <strong className="text-slate-800">{order.order_date}</strong>
                           </p>
                         </div>
                         <div className="text-right">
@@ -5445,41 +5676,10 @@ export default function App() {
                           </span>
                         </div>
                       </div>
-                    ))}
-                  </div>
-                )
-              ) : (() => {
-                const displayOrders =
-                  orderDueViewMode === 'due'
-                    ? shopOrdersSummary.dueTodayOrOverdue
-                    : shopOrdersSummary.upcoming;
-
-                if (displayOrders.length === 0) {
-                  return (
-                    <div className="text-center py-10 bg-[#FAF8F5] rounded-xl border border-dashed border-purple-200">
-                      <Clock className="w-8 h-8 text-purple-300 mx-auto mb-2" />
-                      <p className="text-sm font-medium text-slate-600">
-                        {orderDueViewMode === 'due'
-                          ? 'No orders due today for this shop.'
-                          : 'No upcoming scheduled orders.'}
-                      </p>
-                    </div>
-                  );
-                }
-
-                return (
-                  <div className="space-y-3 max-h-[600px] overflow-y-auto pr-1">
-                    {displayOrders.map((order) => (
-                      <DueOrderBillRow
-                        key={order.id}
-                        order={order}
-                        todayStr={shopOrdersSummary.todayStr}
-                        onSettle={handleSettleOrderDue}
-                      />
-                    ))}
-                  </div>
-                );
-              })()}
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         </main>
@@ -6568,38 +6768,40 @@ export default function App() {
                   {ordersForPrintDate.length === 0 ? (
                     <p className="text-sm text-slate-500">No orders found for this date.</p>
                   ) : (
-                    <table className="w-full border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-[#FAF8F5] text-left text-slate-600">
-                          <th className="border border-purple-100 px-2 py-1.5">Shop</th>
-                          <th className="border border-purple-100 px-2 py-1.5">Time</th>
-                          <th className="border border-purple-100 px-2 py-1.5">Customer</th>
-                          <th className="border border-purple-100 px-2 py-1.5">Contact</th>
-                          <th className="border border-purple-100 px-2 py-1.5">Order</th>
-                          <th className="border border-purple-100 px-2 py-1.5">Status</th>
-                          <th className="border border-purple-100 px-2 py-1.5 text-right">Balance Due</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {ordersForPrintDate.map((order) => (
-                          <tr key={order.id}>
-                            <td className="border border-purple-100 px-2 py-1.5">
-                              {shops.find((shop) => String(shop.id) === String(order.shop_id))?.name || '—'}
-                            </td>
-                            <td className="border border-purple-100 px-2 py-1.5">{order.order_time || '—'}</td>
-                            <td className="border border-purple-100 px-2 py-1.5">{order.customer_name || '—'}</td>
-                            <td className="border border-purple-100 px-2 py-1.5">{order.contact_phone || '—'}</td>
-                            <td className="border border-purple-100 px-2 py-1.5">
-                              {[order.order_ref, order.cake_flavor, order.cake_size].filter(Boolean).join(' · ') || order.order_type || '—'}
-                            </td>
-                            <td className="border border-purple-100 px-2 py-1.5">{order.status || 'Pending'}</td>
-                            <td className="border border-purple-100 px-2 py-1.5 text-right">
-                              ₹{(Number(order.balance_due) || 0).toFixed(2)}
-                            </td>
+                    <div className="report-table-scroll w-full overflow-x-auto">
+                      <table className="w-full border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-[#FAF8F5] text-left text-slate-600">
+                            <th className="border border-purple-100 px-2 py-1.5">Shop</th>
+                            <th className="border border-purple-100 px-2 py-1.5">Time</th>
+                            <th className="border border-purple-100 px-2 py-1.5">Customer</th>
+                            <th className="border border-purple-100 px-2 py-1.5">Contact</th>
+                            <th className="border border-purple-100 px-2 py-1.5">Order</th>
+                            <th className="border border-purple-100 px-2 py-1.5">Status</th>
+                            <th className="border border-purple-100 px-2 py-1.5 text-right">Balance Due</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {ordersForPrintDate.map((order) => (
+                            <tr key={order.id}>
+                              <td className="border border-purple-100 px-2 py-1.5">
+                                {shops.find((shop) => String(shop.id) === String(order.shop_id))?.name || '—'}
+                              </td>
+                              <td className="border border-purple-100 px-2 py-1.5">{order.order_time || '—'}</td>
+                              <td className="border border-purple-100 px-2 py-1.5">{order.customer_name || '—'}</td>
+                              <td className="border border-purple-100 px-2 py-1.5">{order.contact_phone || '—'}</td>
+                              <td className="border border-purple-100 px-2 py-1.5">
+                                {[order.order_ref, order.cake_flavor, order.cake_size].filter(Boolean).join(' · ') || order.order_type || '—'}
+                              </td>
+                              <td className="border border-purple-100 px-2 py-1.5">{order.status || 'Pending'}</td>
+                              <td className="border border-purple-100 px-2 py-1.5 text-right">
+                                ₹{(Number(order.balance_due) || 0).toFixed(2)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                 </section>
 
@@ -6629,26 +6831,28 @@ export default function App() {
                         {outOfStockItems.length === 0 ? (
                           <p className="text-xs text-slate-500">No out-of-stock items.</p>
                         ) : (
-                          <table className="w-full border-collapse text-xs">
-                            <thead>
-                              <tr className="bg-[#FAF8F5] text-left text-slate-600">
-                                <th className="border border-purple-100 px-2 py-1.5">Flavour</th>
-                                <th className="border border-purple-100 px-2 py-1.5">Category</th>
-                                <th className="border border-purple-100 px-2 py-1.5">Item</th>
-                                <th className="border border-purple-100 px-2 py-1.5 text-right">Stock</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {outOfStockItems.map((item) => (
-                                <tr key={item.key}>
-                                  <td className="border border-purple-100 px-2 py-1.5">{item.flavourName || '—'}</td>
-                                  <td className="border border-purple-100 px-2 py-1.5">{item.categoryName}</td>
-                                  <td className="border border-purple-100 px-2 py-1.5">{item.itemName}</td>
-                                  <td className="border border-purple-100 px-2 py-1.5 text-right">{item.stock}</td>
+                          <div className="report-table-scroll w-full overflow-x-auto">
+                            <table className="w-full border-collapse text-xs">
+                              <thead>
+                                <tr className="bg-[#FAF8F5] text-left text-slate-600">
+                                  <th className="border border-purple-100 px-2 py-1.5">Flavour</th>
+                                  <th className="border border-purple-100 px-2 py-1.5">Category</th>
+                                  <th className="border border-purple-100 px-2 py-1.5">Item</th>
+                                  <th className="border border-purple-100 px-2 py-1.5 text-right">Stock</th>
                                 </tr>
-                              ))}
-                            </tbody>
-                          </table>
+                              </thead>
+                              <tbody>
+                                {outOfStockItems.map((item) => (
+                                  <tr key={item.key}>
+                                    <td className="border border-purple-100 px-2 py-1.5">{item.flavourName || '—'}</td>
+                                    <td className="border border-purple-100 px-2 py-1.5">{item.categoryName}</td>
+                                    <td className="border border-purple-100 px-2 py-1.5">{item.itemName}</td>
+                                    <td className="border border-purple-100 px-2 py-1.5 text-right">{item.stock}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
                         )}
                       </div>
                     ))
@@ -6687,30 +6891,32 @@ export default function App() {
                           {shopItems.length === 0 ? (
                             <p className="text-xs text-slate-500">No stock items available for this shop.</p>
                           ) : (
-                            <table className="w-full border-collapse text-xs">
-                              <thead>
-                                <tr className="bg-[#FAF8F5] text-left text-slate-600">
-                                  <th className="border border-purple-100 px-2 py-1.5">Category</th>
-                                  <th className="border border-purple-100 px-2 py-1.5">Flavour</th>
-                                  <th className="border border-purple-100 px-2 py-1.5">Item - Count</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {flavourGroups.map((group) => (
-                                  <tr key={group.key}>
-                                    <td className="border border-purple-100 px-2 py-1.5">{group.categoryName}</td>
-                                    <td className="border border-purple-100 px-2 py-1.5">{group.flavourName || '—'}</td>
-                                    <td className="border border-purple-100 px-2 py-1.5">
-                                      <div className="space-y-1">
-                                        {group.items.map((item) => (
-                                          <div key={item.key}>{item.itemName} - {item.stock}</div>
-                                        ))}
-                                      </div>
-                                    </td>
+                            <div className="report-table-scroll w-full overflow-x-auto">
+                              <table className="w-full border-collapse text-xs">
+                                <thead>
+                                  <tr className="bg-[#FAF8F5] text-left text-slate-600">
+                                    <th className="border border-purple-100 px-2 py-1.5">Category</th>
+                                    <th className="border border-purple-100 px-2 py-1.5">Flavour</th>
+                                    <th className="border border-purple-100 px-2 py-1.5">Item - Count</th>
                                   </tr>
-                                ))}
-                              </tbody>
-                            </table>
+                                </thead>
+                                <tbody>
+                                  {flavourGroups.map((group) => (
+                                    <tr key={group.key}>
+                                      <td className="border border-purple-100 px-2 py-1.5">{group.categoryName}</td>
+                                      <td className="border border-purple-100 px-2 py-1.5">{group.flavourName || '—'}</td>
+                                      <td className="border border-purple-100 px-2 py-1.5">
+                                        <div className="space-y-1">
+                                          {group.items.map((item) => (
+                                            <div key={item.key}>{item.itemName} - {item.stock}</div>
+                                          ))}
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
                           )}
                         </div>
                       );
@@ -6774,20 +6980,20 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="space-y-6">
                 {/* Left Column (Super Admin): Assign Stock to Shop + Transfer Stock Between Shops */}
                 {isAdmin && (
-                  <div className="lg:col-span-4 space-y-6">
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     {/* Form 1: Assign Stock to Shop */}
+                    <details className="bg-white border border-purple-100 shadow-xs rounded-2xl">
+                      <summary className="flex items-center gap-2 p-5 text-purple-950 font-bold cursor-pointer">
+                        <Plus className="w-5 h-5 text-purple-600" />
+                        <span>Assign Stock to Shop</span>
+                      </summary>
                     <form
                       onSubmit={handleAssignStockToShop}
-                      className="bg-white border border-purple-100 shadow-xs rounded-2xl p-5 space-y-4"
+                      className="px-5 pb-5 space-y-4"
                     >
-                      <div className="flex items-center gap-2 text-purple-950 font-bold">
-                        <Plus className="w-5 h-5 text-purple-600" />
-                        <h3>Assign Stock to Shop</h3>
-                      </div>
-
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
                           Shop
@@ -6896,17 +7102,18 @@ export default function App() {
                         )}
                       </button>
                     </form>
+                    </details>
 
                     {/* Form 2: Transfer Stock Between Shops */}
+                    <details className="bg-white border border-purple-100 shadow-xs rounded-2xl">
+                      <summary className="flex items-center gap-2 p-5 text-purple-950 font-bold cursor-pointer">
+                        <ArrowRightLeft className="w-5 h-5 text-purple-600" />
+                        <span>Transfer Stock Between Shops</span>
+                      </summary>
                     <form
                       onSubmit={handleTransferStockBetweenShops}
-                      className="bg-white border border-purple-100 shadow-xs rounded-2xl p-5 space-y-4"
+                      className="px-5 pb-5 space-y-4"
                     >
-                      <div className="flex items-center gap-2 text-purple-950 font-bold">
-                        <ArrowRightLeft className="w-5 h-5 text-purple-600" />
-                        <h3>Transfer Stock Between Shops</h3>
-                      </div>
-
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-3">
                         <div>
                           <label className="block text-xs font-medium text-slate-600 mb-1">
@@ -7050,14 +7257,15 @@ export default function App() {
                         )}
                       </button>
                     </form>
+                      </details>
                   </div>
                 )}
 
                 {/* Right Column: Unified Current Stock + Alerts + Add-to-Stock Updates */}
-                <div className={`${isAdmin ? 'lg:col-span-8' : 'lg:col-span-12'} space-y-5`}>
+                <div className="space-y-5">
                   {/* Filter Bar */}
                   <div className="bg-white border border-purple-100 shadow-xs rounded-2xl p-5 space-y-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
                       <div>
                         <h3 className="font-bold text-purple-950 text-base">
                           Current Stock, Alerts & Quick Update
@@ -7065,18 +7273,6 @@ export default function App() {
                         <p className="text-xs text-slate-500 mt-0.5">
                           Add stock to the current count. Admins can also set an exact count. Click the category-level <strong>Update</strong> button to save.
                         </p>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 bg-[#FAF8F5] border border-purple-200 rounded-xl px-2.5 py-1">
-                        <span className="text-[11px] font-semibold text-slate-500">Soon ≤</span>
-                        <input
-                          type="number"
-                          min="1"
-                          max="100"
-                          value={lowStockThreshold}
-                          onChange={(e) => setLowStockThreshold(e.target.value)}
-                          className="w-12 bg-white border border-purple-200 rounded-md px-1.5 py-0.5 text-center text-xs font-bold text-purple-950 focus:outline-none focus:border-purple-600"
-                        />
                       </div>
                     </div>
 
@@ -7105,7 +7301,7 @@ export default function App() {
                       </div>
 
                       {/* Search */}
-                      <div className="relative flex-1 min-w-[180px]">
+                      <div className="relative w-full min-w-0 flex-none sm:w-52">
                         <Search className="w-3.5 h-3.5 text-purple-400 absolute left-3 top-1/2 -translate-y-1/2" />
                         <input
                           type="text"
@@ -7271,7 +7467,7 @@ export default function App() {
                                     const draftKey = `${shop.id}::${it.id}`;
                                     const draft = stockDrafts[draftKey] || {};
                                     const quantity = parseInt(draft.value, 10);
-                                    const isSetMode = isAdmin && draft.mode === 'set';
+                                    const isSetMode = canSetShopStock && draft.mode === 'set';
                                     const hasValidQuantity =
                                       draft.value !== '' &&
                                       !isNaN(quantity) &&
@@ -7284,6 +7480,17 @@ export default function App() {
                                     return {
                                       shopId: shop.id,
                                       itemId: it.id,
+                                      itemName: it.name,
+                                      flavourName:
+                                        subcategories.find(
+                                          (subcategory) =>
+                                            String(subcategory.id) ===
+                                              String(it.subcategory_id) &&
+                                            String(subcategory.category_id) ===
+                                              String(it.category_id)
+                                        )?.name || 'General / None',
+                                      currentStock,
+                                      quantity,
                                       stock: isSetMode ? quantity : currentStock + quantity,
                                       replace: isSetMode
                                     };
@@ -7324,11 +7531,10 @@ export default function App() {
                                             catDirtyUpdates.length === 0 || Boolean(updatingBatchKey)
                                           }
                                           onClick={() =>
-                                            handleBatchUpdateShopStock(
-                                              catDirtyUpdates,
-                                              'stock',
-                                              batchKey
-                                            )
+                                            setStockUpdatePreview({
+                                              batchKey,
+                                              updates: catDirtyUpdates
+                                            })
                                           }
                                           className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all ${
                                             catDirtyUpdates.length > 0 && !updatingBatchKey
@@ -7346,7 +7552,7 @@ export default function App() {
                                               <CheckCircle2 className="w-3.5 h-3.5" />
                                               <span>
                                                 {catDirtyUpdates.length > 0
-                                                  ? `Update (${catDirtyUpdates.length})`
+                                                  ? `Review (${catDirtyUpdates.length})`
                                                   : 'Update'}
                                               </span>
                                             </>
@@ -7354,6 +7560,76 @@ export default function App() {
                                         </button>
                                       </div>
                                     </div>
+
+                                    {stockUpdatePreview?.batchKey === batchKey && (
+                                      <div className="border-b border-purple-100 bg-purple-50/40 p-4 space-y-3">
+                                        <div>
+                                          <h4 className="text-sm font-bold text-purple-950">
+                                            Review stock changes
+                                          </h4>
+                                          <p className="text-xs text-slate-500">
+                                            Verify these entries before saving them to {shop.name}.
+                                          </p>
+                                        </div>
+                                        <div className="overflow-x-auto rounded-lg border border-purple-100 bg-white">
+                                          <table className="w-full border-collapse text-left text-xs">
+                                            <thead>
+                                              <tr className="bg-[#FAF8F5] text-slate-600">
+                                                <th className="px-3 py-2">Flavour / Item</th>
+                                                <th className="px-3 py-2 text-right">Current</th>
+                                                <th className="px-3 py-2 text-right">Change</th>
+                                                <th className="px-3 py-2 text-right">New stock</th>
+                                              </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-purple-50">
+                                              {stockUpdatePreview.updates.map((update) => (
+                                                <tr key={`${update.shopId}::${update.itemId}`}>
+                                                  <td className="px-3 py-2 font-semibold text-slate-800">
+                                                    {update.flavourName} · {update.itemName}
+                                                  </td>
+                                                  <td className="px-3 py-2 text-right">
+                                                    {update.currentStock}
+                                                  </td>
+                                                  <td className="px-3 py-2 text-right">
+                                                    {update.replace
+                                                      ? `Set to ${update.quantity}`
+                                                      : `Add ${update.quantity}`}
+                                                  </td>
+                                                  <td className="px-3 py-2 text-right font-bold text-purple-900">
+                                                    {update.stock}
+                                                  </td>
+                                                </tr>
+                                              ))}
+                                            </tbody>
+                                          </table>
+                                        </div>
+                                        <div className="flex justify-end gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() => setStockUpdatePreview(null)}
+                                            className="rounded-lg border border-purple-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-purple-50"
+                                          >
+                                            Cancel
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={Boolean(updatingBatchKey)}
+                                            onClick={() => {
+                                              const preview = stockUpdatePreview;
+                                              setStockUpdatePreview(null);
+                                              handleBatchUpdateShopStock(
+                                                preview.updates,
+                                                'stock',
+                                                preview.batchKey
+                                              );
+                                            }}
+                                            className="rounded-lg bg-purple-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-purple-600 disabled:cursor-not-allowed disabled:bg-slate-300"
+                                          >
+                                            Confirm & Update ({stockUpdatePreview.updates.length})
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
 
                                     <div>
                                       <table className="responsive-stack-table w-full text-left border-collapse">
@@ -7385,30 +7661,40 @@ export default function App() {
                                                         item={item}
                                                         stock={currentStock}
                                                         status={status}
-                                                        mode={isAdmin ? draft.mode || 'add' : 'add'}
+                                                        mode={canSetShopStock ? draft.mode || 'add' : 'add'}
                                                         value={draft.value || ''}
-                                                        canSet={isAdmin}
-                                                        onModeChange={(mode) =>
+                                                        canSet={canSetShopStock}
+                                                        onModeChange={(mode) => {
+                                                          setStockUpdatePreview((preview) =>
+                                                            preview?.batchKey === batchKey
+                                                              ? null
+                                                              : preview
+                                                          );
                                                           setStockDrafts((prev) => ({
                                                             ...prev,
                                                             [draftKey]: {
                                                               ...prev[draftKey],
                                                               mode
                                                             }
-                                                          }))
-                                                        }
-                                                        onValueChange={(value) =>
+                                                          }));
+                                                        }}
+                                                        onValueChange={(value) => {
+                                                          setStockUpdatePreview((preview) =>
+                                                            preview?.batchKey === batchKey
+                                                              ? null
+                                                              : preview
+                                                          );
                                                           setStockDrafts((prev) => ({
                                                             ...prev,
                                                             [draftKey]: {
                                                               ...prev[draftKey],
-                                                              mode: isAdmin
+                                                              mode: canSetShopStock
                                                                 ? prev[draftKey]?.mode || 'add'
                                                                 : 'add',
                                                               value
                                                             }
-                                                          }))
-                                                        }
+                                                          }));
+                                                        }}
                                                       />
                                                     );
                                                   })}
@@ -7714,7 +8000,7 @@ export default function App() {
 
               {/* Right Column: Tabular Grouped-by-Category View */}
               <div className="lg:col-span-9 space-y-5">
-                <div className="bg-white border border-purple-100 shadow-xs rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="bg-white border border-purple-100 shadow-xs rounded-2xl p-5 space-y-3">
                   <div>
                     <h3 className="font-bold text-purple-950 text-base">
                       Update Details (Grouped by Category)
@@ -7723,25 +8009,91 @@ export default function App() {
                       Edit item details in each row, then save changes from the category heading.
                     </p>
                   </div>
-                  <div className="relative shrink-0">
-                    <Search className="w-3.5 h-3.5 text-purple-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      placeholder="Search category, flavour, item..."
-                      value={menuEditorSearchQuery}
-                      onChange={(e) => setMenuEditorSearchQuery(e.target.value)}
-                      className="bg-[#FAF8F5] border border-purple-200 rounded-xl pl-8 pr-7 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white w-full sm:w-56"
-                    />
-                    {menuEditorSearchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => setMenuEditorSearchQuery('')}
-                        aria-label="Clear menu editor search"
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+                  <div className="grid w-full min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+                    <select
+                      value={menuEditorCategoryFilter}
+                      onChange={(event) => {
+                        setMenuEditorCategoryFilter(event.target.value);
+                        setMenuEditorSubcategoryFilter('ALL');
+                        setMenuEditorItemFilter('ALL');
+                      }}
+                      aria-label="Filter menu editor by category"
+                      className="w-full min-w-0 rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-1.5 text-xs text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                    >
+                      <option value="ALL">All Categories</option>
+                      {categories.map((category) => (
+                        <option key={category.id} value={category.id}>
+                          {category.name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={menuEditorSubcategoryFilter}
+                      onChange={(event) => {
+                        setMenuEditorSubcategoryFilter(event.target.value);
+                        setMenuEditorItemFilter('ALL');
+                      }}
+                      aria-label="Filter menu editor by subcategory"
+                      className="w-full min-w-0 rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-1.5 text-xs text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                    >
+                      <option value="ALL">All Subcategories</option>
+                      {menuEditorAvailableSubcategories.map((subcategory) => (
+                        <option key={subcategory.id} value={subcategory.id}>
+                          {subcategory.name}
+                        </option>
+                      ))}
+                      {menuEditorHasGeneralItems && (
+                        <option value="GENERAL">General / None</option>
+                      )}
+                    </select>
+                    <select
+                      value={menuEditorItemFilter}
+                      onChange={(event) => setMenuEditorItemFilter(event.target.value)}
+                      aria-label="Filter menu editor by item"
+                      className="w-full min-w-0 rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-1.5 text-xs text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                    >
+                      <option value="ALL">All Items</option>
+                      {menuEditorAvailableItems.map((item) => {
+                        const categoryName =
+                          categories.find(
+                            (category) => String(category.id) === String(item.category_id)
+                          )?.name || 'Uncategorized';
+                        const subcategoryName =
+                          subcategories.find(
+                            (subcategory) =>
+                              String(subcategory.id) === String(item.subcategory_id)
+                          )?.name || 'General';
+                        return (
+                          <option key={item.id} value={item.id}>
+                            {item.name}
+                            {menuEditorCategoryFilter === 'ALL' ? ` · ${categoryName}` : ''}
+                            {menuEditorSubcategoryFilter === 'ALL'
+                              ? ` · ${subcategoryName}`
+                              : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                    <div className="relative min-w-0 w-full">
+                      <Search className="w-3.5 h-3.5 text-purple-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        placeholder="Search flavour, item..."
+                        value={menuEditorSearchQuery}
+                        onChange={(e) => setMenuEditorSearchQuery(e.target.value)}
+                        className="w-full min-w-0 bg-[#FAF8F5] border border-purple-200 rounded-xl pl-8 pr-7 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
+                      />
+                      {menuEditorSearchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setMenuEditorSearchQuery('')}
+                          aria-label="Clear menu editor search"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -7752,6 +8104,11 @@ export default function App() {
                 ) : (() => {
                   const menuSearchQ = menuEditorSearchQuery.trim().toLowerCase();
                   const visibleMenuCategoryCards = categories
+                    .filter(
+                      (category) =>
+                        menuEditorCategoryFilter === 'ALL' ||
+                        String(category.id) === String(menuEditorCategoryFilter)
+                    )
                     .map((cat) => {
                       const catItems = items.filter(
                         (it) => String(it.category_id) === String(cat.id)
@@ -7790,23 +8147,46 @@ export default function App() {
 
                       const catMatchesSearch =
                         !menuSearchQ || cat.name.toLowerCase().includes(menuSearchQ);
-                      const filteredFlavourRows = catMatchesSearch
-                        ? flavourRows
-                        : flavourRows
-                            .map((row) => {
-                              if (row.flavourName.toLowerCase().includes(menuSearchQ)) {
-                                return row;
-                              }
-                              const matchedItems = row.items.filter((it) =>
-                                it.name.toLowerCase().includes(menuSearchQ)
-                              );
-                              return matchedItems.length > 0
-                                ? { ...row, items: matchedItems }
-                                : null;
-                            })
-                            .filter(Boolean);
+                      const filteredFlavourRows = flavourRows
+                        .filter((row) => {
+                          if (menuEditorSubcategoryFilter === 'ALL') return true;
+                          if (menuEditorSubcategoryFilter === 'GENERAL') {
+                            return !row.subcategoryObj;
+                          }
+                          return (
+                            String(row.subcategoryObj?.id) === menuEditorSubcategoryFilter
+                          );
+                        })
+                        .map((row) => {
+                          const selectedItems = row.items.filter(
+                            (item) =>
+                              menuEditorItemFilter === 'ALL' ||
+                              String(item.id) === menuEditorItemFilter
+                          );
+                          if (selectedItems.length === 0) return null;
+                          if (
+                            !menuSearchQ ||
+                            catMatchesSearch ||
+                            row.flavourName.toLowerCase().includes(menuSearchQ)
+                          ) {
+                            return { ...row, items: selectedItems };
+                          }
+                          const matchedItems = selectedItems.filter((item) =>
+                            item.name.toLowerCase().includes(menuSearchQ)
+                          );
+                          return matchedItems.length > 0
+                            ? { ...row, items: matchedItems }
+                            : null;
+                        })
+                        .filter(Boolean);
 
-                      if (menuSearchQ && !catMatchesSearch && filteredFlavourRows.length === 0) {
+                      const hasSpecificMenuFilter =
+                        menuEditorSubcategoryFilter !== 'ALL' ||
+                        menuEditorItemFilter !== 'ALL';
+                      if (
+                        filteredFlavourRows.length === 0 &&
+                        ((menuSearchQ && !catMatchesSearch) || hasSpecificMenuFilter)
+                      ) {
                         return null;
                       }
 
@@ -7827,9 +8207,9 @@ export default function App() {
                       return (
                         <div
                           key={cat.id}
-                          className="bg-white border border-purple-100 shadow-xs rounded-2xl overflow-hidden"
+                          className="bg-white border border-purple-100 shadow-xs rounded-2xl"
                         >
-                          <div className="px-5 py-3.5 bg-purple-50/70 border-b border-purple-100 flex flex-wrap items-center justify-between gap-2">
+                          <div className="sticky top-28 sm:top-16 z-20 rounded-t-2xl px-5 py-3.5 bg-purple-50/95 backdrop-blur border-b border-purple-100 flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-bold text-purple-950 text-sm">
                                 {cat.name}
@@ -7914,7 +8294,12 @@ export default function App() {
                                   filteredFlavourRows.map((row) => {
                                     const subcatHasBilledItems =
                                       Boolean(row.subcategoryObj) &&
-                                      (row.items.some((it) => billedItemIds.has(it.id)) ||
+                                      (catItems.some(
+                                        (item) =>
+                                          String(item.subcategory_id) ===
+                                            String(row.subcategoryObj.id) &&
+                                          billedItemIds.has(item.id)
+                                      ) ||
                                         bills.some((bill) =>
                                           (bill.items || []).some(
                                             (line) =>
@@ -7988,7 +8373,15 @@ export default function App() {
 
                   return visibleMenuCategoryCards.length === 0 ? (
                     <div className="bg-white border border-dashed border-purple-200 rounded-2xl p-10 text-center text-xs text-slate-400">
-                      No menu items matching "{menuEditorSearchQuery}".
+                      No menu items found
+                      {menuEditorCategoryFilter !== 'ALL'
+                        ? ` in ${
+                            categories.find(
+                              (category) => String(category.id) === String(menuEditorCategoryFilter)
+                            )?.name || 'the selected category'
+                          }`
+                        : ''}
+                      {menuSearchQ ? ` matching "${menuEditorSearchQuery}"` : ''}.
                     </div>
                   ) : (
                     <div className="space-y-5">{visibleMenuCategoryCards}</div>

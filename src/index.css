@@ -115,6 +115,10 @@
     display: none !important;
   }
 
+  .print-report-root .report-table-scroll {
+    overflow: visible !important;
+  }
+
   body[data-print-report="out-of-stock"] .print-report-root .print-report-section:not(#report-out-of-stock),
   body[data-print-report="current-stock"] .print-report-root .print-report-section:not(#report-current-stock),
   body[data-print-report="orders-due"] .print-report-root .print-report-section:not(#report-orders-due) {
