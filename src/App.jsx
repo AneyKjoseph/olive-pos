@@ -128,6 +128,29 @@ const isItemAvailableAtShop = (item, shopId) =>
   !shopId ||
   !Array.isArray(item?.available_shop_ids) ||
   item.available_shop_ids.some((availableShopId) => String(availableShopId) === String(shopId));
+const getAssortedBoxSize = (item, subcategories) => {
+  const subcategory = subcategories.find(
+    (entry) => String(entry.id) === String(item?.subcategory_id)
+  );
+  if (subcategory?.name.trim().toLowerCase() !== 'assorted box') return null;
+  const itemType = String(item?.name ?? '').trim();
+  if (!/^\d+$/.test(itemType)) return null;
+  const size = Number.parseInt(itemType, 10);
+  return Number.isSafeInteger(size) && size > 0 ? size : null;
+};
+const getCartStockDeductions = (entries) => {
+  const deductions = new Map();
+  entries.forEach((entry) => {
+    const stockItems = entry.assortedItems || [entry.item];
+    stockItems.forEach((stockItem) => {
+      deductions.set(
+        stockItem.id,
+        (deductions.get(stockItem.id) || 0) + entry.quantity
+      );
+    });
+  });
+  return deductions;
+};
 
 const getLocalDateStr = (dateObj = new Date()) => {
   const yyyy = dateObj.getFullYear();
@@ -318,6 +341,8 @@ export default function App() {
 
   // Sales POS Cart State
   const [cart, setCart] = useState([]);
+  const [assortedBoxItem, setAssortedBoxItem] = useState(null);
+  const [assortedSelections, setAssortedSelections] = useState({});
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false);
   const [salesChannel, setSalesChannel] = useState('shop_pos');
   const [paymentMethod, setPaymentMethod] = useState('Cash');
@@ -587,7 +612,6 @@ export default function App() {
       hasSyncedForAuthSessionRef.current = true;
       syncFromSupabaseRef.current(true);
     }
-
     const handleFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
         syncFromSupabaseRef.current(true);
@@ -1487,20 +1511,23 @@ export default function App() {
       });
   }, [items, shopStocks, activeShopId]);
 
+  const isAssortedBoxItem = useCallback(
+    (item) => getAssortedBoxSize(item, subcategories) !== null,
+    [subcategories]
+  );
+
   const reservedStockByItemId = useMemo(() => {
-    const reserved = new Map();
-    cart.forEach((entry) => {
-      reserved.set(
-        entry.item.id,
-        (reserved.get(entry.item.id) || 0) + entry.quantity
-      );
-    });
-    return reserved;
+    return getCartStockDeductions(cart);
   }, [cart]);
 
   const addToCart = (item) => {
     if (shops.length > 0 && !activeShopId) {
       showToast('Please select a Shop Sales Profile first.', 'error');
+      return;
+    }
+    if (isAssortedBoxItem(item)) {
+      setAssortedBoxItem(item);
+      setAssortedSelections({});
       return;
     }
     if (item.stock <= 0) {
@@ -1513,22 +1540,90 @@ export default function App() {
       return;
     }
     setCart((prev) => {
-      const existing = prev.find((c) => c.item.id === item.id);
+      const existing = prev.find((c) => (c.cartKey || c.item.id) === item.id);
       if (existing) return prev.map((c) =>
-        c.item.id === item.id ? { ...c, quantity: c.quantity + 1 } : c
+        (c.cartKey || c.item.id) === item.id ? { ...c, quantity: c.quantity + 1 } : c
       );
-      return [...prev, { item, quantity: 1 }];
+      return [...prev, { item, quantity: 1, cartKey: item.id }];
     });
   };
 
-  const updateCartQty = (itemId, delta) => {
+  const addAssortedBoxToCart = () => {
+    if (!assortedBoxItem) return;
+    const boxSize = getAssortedBoxSize(assortedBoxItem, subcategories);
+    const selectedItems = Object.values(assortedSelections);
+    if (!boxSize || selectedItems.length !== boxSize) {
+      showToast(`Select exactly ${boxSize || 'the required number of'} different flavours.`, 'error');
+      return;
+    }
+    const selectedFlavours = selectedItems.map((item) => item.subcategory_id);
+    if (new Set(selectedFlavours).size !== selectedItems.length) {
+      showToast('Select only one item from each flavour.', 'error');
+      return;
+    }
+    const unavailableItem = selectedItems.find((item) => {
+      const currentItem = shopCatalogItems.find((entry) => entry.id === item.id);
+      return (
+        !currentItem ||
+        Number(currentItem.stock) <= (reservedStockByItemId.get(item.id) || 0) ||
+        !isItemDisplayed(currentItem) ||
+        !isItemAvailableAtShop(currentItem, activeShopId)
+      );
+    });
+    if (unavailableItem) {
+      showToast(`"${unavailableItem.name}" no longer has enough stock for this box.`, 'error');
+      return;
+    }
+    const cartKey = `${assortedBoxItem.id}:${selectedItems
+      .map((item) => item.id)
+      .sort()
+      .join(',')}`;
+    setCart((prev) => {
+      const existing = prev.find((entry) => (entry.cartKey || entry.item.id) === cartKey);
+      if (existing) {
+        return prev.map((entry) =>
+          (entry.cartKey || entry.item.id) === cartKey
+            ? { ...entry, quantity: entry.quantity + 1 }
+            : entry
+        );
+      }
+      return [
+        ...prev,
+        {
+          item: assortedBoxItem,
+          quantity: 1,
+          assortedItems: selectedItems,
+          cartKey
+        }
+      ];
+    });
+    setAssortedBoxItem(null);
+    setAssortedSelections({});
+  };
+
+  const getCartEntryMaxQuantity = (entry) => {
+    const cartKey = entry.cartKey || entry.item.id;
+    const otherDeductions = getCartStockDeductions(
+      cart.filter((candidate) => (candidate.cartKey || candidate.item.id) !== cartKey)
+    );
+    return (entry.assortedItems || [entry.item]).reduce((maxQuantity, stockItem) => {
+      const currentItem = shopCatalogItems.find((item) => item.id === stockItem.id);
+      const available = Math.max(
+        0,
+        Number(currentItem?.stock || 0) - (otherDeductions.get(stockItem.id) || 0)
+      );
+      return Math.min(maxQuantity, available);
+    }, Number.POSITIVE_INFINITY);
+  };
+
+  const updateCartQty = (cartKey, delta) => {
     setCart((prev) =>
       prev
         .map((c) => {
-          if (c.item.id !== itemId) return c;
+          if ((c.cartKey || c.item.id) !== cartKey) return c;
           const nextQty = c.quantity + delta;
-          if (nextQty > c.item.stock) {
-            showToast(`Max available stock (${c.item.stock}) reached in this shop.`, 'error');
+          if (nextQty > getCartEntryMaxQuantity(c)) {
+            showToast('Not enough stock is available for that quantity.', 'error');
             return c;
           }
           return { ...c, quantity: nextQty };
@@ -1537,26 +1632,29 @@ export default function App() {
     );
   };
 
-  const setExactCartQty = (itemId, rawValue) => {
+  const setExactCartQty = (cartKey, rawValue) => {
     const parsed = parseInt(rawValue, 10);
     if (isNaN(parsed) || parsed <= 0) {
-      removeFromCart(itemId);
+      removeFromCart(cartKey);
       return;
     }
     setCart((prev) =>
       prev.map((c) => {
-        if (c.item.id !== itemId) return c;
-        if (parsed > c.item.stock) {
-          showToast(`Only ${c.item.stock} units available in this shop.`, 'error');
-          return { ...c, quantity: c.item.stock };
+        if ((c.cartKey || c.item.id) !== cartKey) return c;
+        const maxQuantity = getCartEntryMaxQuantity(c);
+        if (parsed > maxQuantity) {
+          showToast(`Only ${maxQuantity} unit(s) are available for this item.`, 'error');
+          return { ...c, quantity: maxQuantity };
         }
         return { ...c, quantity: parsed };
       })
     );
   };
 
-  const removeFromCart = (itemId) => {
-    setCart((prev) => prev.filter((entry) => entry.item.id !== itemId));
+  const removeFromCart = (cartKey) => {
+    setCart((prev) =>
+      prev.filter((entry) => (entry.cartKey || entry.item.id) !== cartKey)
+    );
   };
 
   const cartSubtotal = useMemo(
@@ -1592,16 +1690,22 @@ export default function App() {
   const handleGenerateBill = async () => {
     if (cart.length === 0 || isGeneratingBill) return;
 
-    const unavailableCartEntry = cart.find((entry) => {
-      const currentItem = items.find((catalogItem) => catalogItem.id === entry.item.id) || entry.item;
-      return !isItemDisplayed(currentItem) || !isItemAvailableAtShop(currentItem, activeShopId);
-    });
+    const unavailableCartEntry = cart.find((entry) =>
+      (entry.assortedItems || [entry.item]).some((cartItem) => {
+        const currentItem =
+          items.find((catalogItem) => catalogItem.id === cartItem.id) || cartItem;
+        return (
+          !isItemDisplayed(currentItem) ||
+          !isItemAvailableAtShop(currentItem, activeShopId)
+        );
+      })
+    );
     if (unavailableCartEntry) {
-      showToast(`"${unavailableCartEntry.item.name}" is hidden or unavailable for the selected shop.`, 'error');
+      showToast('A selected item is hidden or unavailable for the selected shop.', 'error');
       return;
     }
 
-    const stockDeductions = new Map(cart.map((entry) => [entry.item.id, entry.quantity]));
+    const stockDeductions = getCartStockDeductions(cart);
     const insufficientStock = Array.from(stockDeductions.entries()).find(([itemId, quantity]) => {
       const currentItem = shopCatalogItems.find((item) => item.id === itemId);
       return !currentItem || Number(currentItem.stock) < quantity;
@@ -1651,11 +1755,23 @@ export default function App() {
     const lineItemsPayload = cart.map((entry) => {
       const cat = categories.find((c) => c.id === entry.item.category_id);
       const subcat = subcategories.find((sc) => sc.id === entry.item.subcategory_id);
+      const boxSize = getAssortedBoxSize(entry.item, subcategories);
+      const itemName = boxSize
+        ? `Assorted Box of ${boxSize} (${entry.assortedItems
+            .map((item) => {
+              const flavour = subcategories.find(
+                (subcategory) =>
+                  String(subcategory.id) === String(item.subcategory_id)
+              );
+              return flavour ? flavour.name : item.name;
+            })
+            .join(', ')})`
+        : entry.item.name;
       return {
         item_id: entry.item.id,
-        item_name: entry.item.name,
+        item_name: itemName,
         category_name: cat ? cat.name : 'Uncategorized',
-        subcategory_name: subcat ? subcat.name : '',
+        subcategory_name: boxSize ? '' : subcat ? subcat.name : '',
         quantity: entry.quantity,
         unit_price: Number(entry.item.price),
         subtotal: Number(entry.item.price) * entry.quantity
@@ -2500,10 +2616,27 @@ export default function App() {
       return;
     }
     const price = parseFloat(newItemPrice);
-    if (!newItemName.trim() || isNaN(price) || price < 0) {
+    const matchingSubcategory = subcategories.find(
+      (subcategory) =>
+        String(subcategory.id) === String(newItemSubcategory) &&
+        String(subcategory.category_id) === String(newItemCategory)
+    );
+    const isAssortedBox =
+      matchingSubcategory?.name.trim().toLowerCase() === 'assorted box';
+    const parsedBoxSize = Number.parseInt(newItemName.trim(), 10);
+    if (
+      !newItemName.trim() ||
+      isNaN(price) ||
+      price < 0 ||
+      (isAssortedBox &&
+        (!/^\d+$/.test(newItemName.trim()) ||
+          !Number.isSafeInteger(parsedBoxSize) ||
+          parsedBoxSize <= 0))
+    ) {
       showToast('Please enter a valid product/type name and unit price.', 'error');
       return;
     }
+    const cleanItemName = isAssortedBox ? String(parsedBoxSize) : newItemName.trim();
 
     const validSubcatId =
       newItemSubcategory &&
@@ -2519,7 +2652,7 @@ export default function App() {
         await supabase.request('items', {
           method: 'POST',
           body: JSON.stringify({
-            name: newItemName.trim(),
+            name: cleanItemName,
             category_id: newItemCategory,
             subcategory_id: validSubcatId,
             price,
@@ -2532,7 +2665,7 @@ export default function App() {
       } else {
         const created = {
           id: `item-${Date.now()}`,
-          name: newItemName.trim(),
+          name: cleanItemName,
           category_id: newItemCategory,
           subcategory_id: validSubcatId,
           price,
@@ -2620,10 +2753,25 @@ export default function App() {
       isItemBilled && targetItem ? targetItem.category_id : newCategoryId || targetItem?.category_id;
     const cleanSubcatId =
       finalCategoryId === targetItem?.category_id ? newSubcategoryId || null : null;
-    const cleanTypeName = (newTypeName ?? targetItem?.name ?? '').trim() || targetItem?.name;
+    let cleanTypeName = (newTypeName ?? targetItem?.name ?? '').trim() || targetItem?.name;
     const finalIsDisplayed = isDisplayed ?? targetItem?.is_displayed ?? true;
     const finalAvailableShopIds =
       availableShopIds ?? targetItem?.available_shop_ids ?? null;
+    const finalSubcategory = subcategories.find(
+      (subcategory) => String(subcategory.id) === String(cleanSubcatId)
+    );
+    if (finalSubcategory?.name.trim().toLowerCase() === 'assorted box') {
+      const boxSize = Number.parseInt(cleanTypeName, 10);
+      if (
+        !/^\d+$/.test(cleanTypeName) ||
+        !Number.isSafeInteger(boxSize) ||
+        boxSize <= 0
+      ) {
+        showToast('Assorted Box item types must be a positive whole number.', 'error');
+        return false;
+      }
+      cleanTypeName = String(boxSize);
+    }
 
     if (isItemBilled && newCategoryId && targetItem && newCategoryId !== targetItem.category_id) {
       showToast('Category cannot be changed for billed items. Only price/name can be updated.', 'error');
@@ -3795,7 +3943,9 @@ export default function App() {
     const seen = new Set();
     return categories.filter((cat) => {
       const hasStock = shopCatalogItems.some(
-        (it) => it.category_id === cat.id && Number(it.stock) > 0
+        (it) =>
+          it.category_id === cat.id &&
+          (Number(it.stock) > 0 || isAssortedBoxItem(it))
       );
       if (!hasStock) return false;
       const key = cat.name.trim().toLowerCase();
@@ -3803,7 +3953,7 @@ export default function App() {
       seen.add(key);
       return true;
     });
-  }, [categories, shopCatalogItems]);
+  }, [categories, shopCatalogItems, subcategories, isAssortedBoxItem]);
 
   // Distinct in-stock Sub-Categories (Flavours / Items) for currently selected Category filter in POS
   const activePosSubcategories = useMemo(() => {
@@ -3815,7 +3965,7 @@ export default function App() {
         (it) =>
           it.category_id === selectedCategoryFilter &&
           it.subcategory_id === sc.id &&
-          Number(it.stock) > 0
+          (Number(it.stock) > 0 || isAssortedBoxItem(it))
       );
       if (!hasStock) return false;
       const key = sc.name.trim().toLowerCase();
@@ -3823,7 +3973,7 @@ export default function App() {
       seen.add(key);
       return true;
     });
-  }, [subcategories, selectedCategoryFilter, shopCatalogItems]);
+  }, [subcategories, selectedCategoryFilter, shopCatalogItems, isAssortedBoxItem]);
 
   const activePosHasGeneralItems = useMemo(
     () =>
@@ -3850,7 +4000,7 @@ export default function App() {
   const activePosItemTypes = useMemo(() => {
     const itemTypes = new Map();
     shopCatalogItems.forEach((item) => {
-      if (Number(item.stock) <= 0) return;
+      if (Number(item.stock) <= 0 && !isAssortedBoxItem(item)) return;
       if (selectedCategoryFilter !== 'ALL' && item.category_id !== selectedCategoryFilter) return;
 
       const name = (item.name || '').trim();
@@ -3864,7 +4014,7 @@ export default function App() {
       }
     });
     return Array.from(itemTypes.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [shopCatalogItems, selectedCategoryFilter]);
+  }, [shopCatalogItems, selectedCategoryFilter, subcategories, isAssortedBoxItem]);
 
   // Reset POS category/subcategory filter if all items in that selection sell out
   useEffect(() => {
@@ -3910,7 +4060,7 @@ export default function App() {
   const visiblePosItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return shopCatalogItems.filter((it) => {
-      if (Number(it.stock) <= 0) return false;
+      if (Number(it.stock) <= 0 && !isAssortedBoxItem(it)) return false;
       const matchesCat =
         selectedCategoryFilter === 'ALL' || it.category_id === selectedCategoryFilter;
       const itemSubcategory = subcategories.find(
@@ -3937,8 +4087,33 @@ export default function App() {
     selectedCategoryFilter,
     selectedSubcategoryFilter,
     selectedPosItemTypeFilter,
-    searchQuery
+    searchQuery,
+    isAssortedBoxItem
   ]);
+
+  const assortedFlavourGroups = useMemo(() => {
+    if (!assortedBoxItem) return [];
+    return subcategories
+      .filter(
+        (subcategory) =>
+          String(subcategory.category_id) === String(assortedBoxItem.category_id) &&
+          subcategory.name.trim().toLowerCase() !== 'assorted box'
+      )
+      .map((subcategory) => ({
+        subcategory,
+        items: shopCatalogItems
+          .filter(
+            (item) =>
+              String(item.category_id) === String(assortedBoxItem.category_id) &&
+              String(item.subcategory_id) === String(subcategory.id) &&
+              Number(item.stock) > 0 &&
+              isItemDisplayed(item) &&
+              isItemAvailableAtShop(item, activeShopId)
+          )
+          .sort((left, right) => left.name.localeCompare(right.name))
+      }))
+      .filter((group) => group.items.length > 0);
+  }, [assortedBoxItem, subcategories, shopCatalogItems, activeShopId]);
 
   // Distinct filters + Date Picker for Dedicated Generated Bills Tab
   const visibleLedgerBills = useMemo(() => {
@@ -4361,13 +4536,17 @@ export default function App() {
                                 </div>
                                 <div className="min-w-0">
                                   <p className="text-sm font-bold text-slate-900 truncate">
-                                    {item.name}
+                                    {isAssortedBoxItem(item)
+                                      ? `Assorted Box of ${getAssortedBoxSize(item, subcategories)}`
+                                      : item.name}
                                   </p>
                                   <p className="text-xs text-slate-500 truncate">
                                     {cat?.name || 'General'}
                                     {subcat ? ` • ${subcat.name}` : ''} •{' '}
                                     <span className="text-purple-700 font-semibold">
-                                      {availableStock} left
+                                      {isAssortedBoxItem(item)
+                                        ? `Choose ${getAssortedBoxSize(item, subcategories)}`
+                                        : `${availableStock} left`}
                                     </span>
                                   </p>
                                 </div>
@@ -4586,14 +4765,22 @@ export default function App() {
                                   : 'bg-purple-100 text-purple-800'
                               }`}
                             >
-                              {availableStock} left
+                              {isAssortedBoxItem(item)
+                                ? `${getAssortedBoxSize(item, subcategories)} flavours`
+                                : `${availableStock} left`}
                             </span>
                           </div>
                           <h3
                             className="font-bold text-slate-900 text-xs sm:text-base leading-snug line-clamp-2 sm:truncate"
-                            title={item.name}
+                            title={
+                              isAssortedBoxItem(item)
+                                ? `Assorted Box of ${getAssortedBoxSize(item, subcategories)}`
+                                : item.name
+                            }
                           >
-                            {item.name}
+                            {isAssortedBoxItem(item)
+                              ? `Assorted Box of ${getAssortedBoxSize(item, subcategories)}`
+                              : item.name}
                           </h3>
                           {subcat && (
                             <p className="text-xs font-semibold text-purple-700 truncate mt-0.5">
@@ -4610,6 +4797,10 @@ export default function App() {
                         </span>
                         <button
                           type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            addToCart(item);
+                          }}
                           className={`min-h-10 rounded-xl font-semibold flex items-center gap-1 px-2 sm:px-3 py-1.5 text-xs transition-colors ${
                             inCart
                               ? 'bg-purple-700 text-white shadow-2xs'
@@ -4684,11 +4875,13 @@ export default function App() {
                     </p>
                   </div>
                 ) : (
-                  cart.map(({ item, quantity }) => {
+                  cart.map((entry) => {
+                    const { item, quantity } = entry;
+                    const cartKey = entry.cartKey || item.id;
                     const subcat = subcategories.find((sc) => sc.id === item.subcategory_id);
                     return (
                       <div
-                        key={item.id}
+                        key={cartKey}
                         className="flex items-center justify-between gap-3 bg-[#FAF8F5] border border-purple-100 rounded-xl p-3"
                       >
                         <div className="w-14 h-14 rounded-full bg-purple-100/70 text-purple-500 flex items-center justify-center shrink-0">
@@ -4696,12 +4889,27 @@ export default function App() {
                         </div>
                         <div className="min-w-0 flex-1">
                           <h4 className="text-sm sm:text-base font-bold text-slate-900 truncate">
-                            {item.name}
+                            {isAssortedBoxItem(item)
+                              ? `Assorted Box of ${getAssortedBoxSize(item, subcategories)}`
+                              : item.name}
                           </h4>
                           {subcat && (
                             <span className="inline-block text-xs font-semibold text-purple-700 bg-purple-100/70 px-2 py-0.5 rounded mb-0.5">
                               {subcat.name}
                             </span>
+                          )}
+                          {entry.assortedItems && (
+                            <p className="text-xs text-slate-600 mt-0.5">
+                              {entry.assortedItems
+                                .map((selectedItem) => {
+                                  const flavour = subcategories.find(
+                                    (subcategory) =>
+                                      subcategory.id === selectedItem.subcategory_id
+                                  );
+                                  return flavour?.name || selectedItem.name;
+                                })
+                                .join(', ')}
+                            </p>
                           )}
                           <p className="text-xs sm:text-sm text-slate-600">
                             ₹{Number(item.price).toFixed(2)} × {quantity} ={' '}
@@ -4714,7 +4922,7 @@ export default function App() {
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => updateCartQty(item.id, -1)}
+                            onClick={() => updateCartQty(cartKey, -1)}
                             title="Decrease quantity"
                             className="w-8 h-8 rounded-lg bg-white border border-purple-200 hover:bg-purple-50 flex items-center justify-center text-purple-900"
                           >
@@ -4723,15 +4931,15 @@ export default function App() {
                           <input
                             type="number"
                             min="1"
-                            max={item.stock}
+                            max={getCartEntryMaxQuantity(entry)}
                             value={quantity}
-                            onChange={(e) => setExactCartQty(item.id, e.target.value)}
+                            onChange={(e) => setExactCartQty(cartKey, e.target.value)}
                             title="Edit item quantity"
                             className="w-12 h-8 text-center text-sm font-bold text-purple-950 bg-white border border-purple-200 rounded-lg focus:outline-none focus:border-purple-600"
                           />
                           <button
                             type="button"
-                            onClick={() => updateCartQty(item.id, 1)}
+                            onClick={() => updateCartQty(cartKey, 1)}
                             title="Increase quantity"
                             className="w-8 h-8 rounded-lg bg-white border border-purple-200 hover:bg-purple-50 flex items-center justify-center text-purple-900"
                           >
@@ -4739,7 +4947,7 @@ export default function App() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => removeFromCart(item.id)}
+                            onClick={() => removeFromCart(cartKey)}
                             title="Delete item from cart"
                             className="w-8 h-8 rounded-lg bg-white border border-rose-200 hover:bg-rose-100 text-rose-600 flex items-center justify-center ml-0.5"
                           >
@@ -5008,6 +5216,135 @@ export default function App() {
             )}
           </div>
         </main>
+      )}
+
+      {assortedBoxItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              setAssortedBoxItem(null);
+              setAssortedSelections({});
+            }
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="assorted-box-title"
+            className="w-full max-w-xl rounded-2xl bg-white p-5 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-purple-100 pb-3">
+              <div>
+                <h2 id="assorted-box-title" className="text-lg font-bold text-purple-950">
+                  Choose {getAssortedBoxSize(assortedBoxItem, subcategories)} flavours
+                </h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  Select one item from each different flavour for{' '}
+                  {categories.find(
+                    (category) => category.id === assortedBoxItem.category_id
+                  )?.name || 'this category'}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAssortedBoxItem(null);
+                  setAssortedSelections({});
+                }}
+                aria-label="Close assorted box selector"
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-purple-50 hover:text-purple-900"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="my-4 max-h-[55vh] space-y-3 overflow-y-auto">
+              {assortedFlavourGroups.length === 0 ? (
+                <p className="rounded-xl bg-amber-50 p-4 text-sm text-amber-800">
+                  No in-stock flavours are available for this assorted box.
+                </p>
+              ) : (
+                assortedFlavourGroups.map(({ subcategory, items: flavourItems }) => {
+                  const selectedItemId = assortedSelections[subcategory.id]?.id || '';
+                  const selectionCount = Object.keys(assortedSelections).length;
+                  const boxSize = getAssortedBoxSize(assortedBoxItem, subcategories);
+                  return (
+                    <label key={subcategory.id} className="block">
+                      <span className="mb-1 block text-sm font-semibold text-slate-700">
+                        {subcategory.name}
+                      </span>
+                      <select
+                        value={selectedItemId}
+                        disabled={!selectedItemId && selectionCount >= boxSize}
+                        onChange={(event) => {
+                          const selectedItem = flavourItems.find(
+                            (item) => String(item.id) === event.target.value
+                          );
+                          setAssortedSelections((current) => {
+                            const next = { ...current };
+                            if (selectedItem) next[subcategory.id] = selectedItem;
+                            else delete next[subcategory.id];
+                            return next;
+                          });
+                        }}
+                        className="w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2.5 text-sm focus:border-purple-600 focus:outline-none"
+                      >
+                        <option value="">Choose an item type</option>
+                        {flavourItems.map((flavourItem) => {
+                          const available =
+                            Number(flavourItem.stock) -
+                            (reservedStockByItemId.get(flavourItem.id) || 0);
+                          return (
+                            <option
+                              key={flavourItem.id}
+                              value={flavourItem.id}
+                              disabled={available <= 0}
+                            >
+                              {flavourItem.name} · {Math.max(0, available)} available
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-purple-100 pt-4">
+              <span className="text-sm font-semibold text-slate-600">
+                {Object.keys(assortedSelections).length} /{' '}
+                {getAssortedBoxSize(assortedBoxItem, subcategories)} selected · ₹
+                {Number(assortedBoxItem.price).toFixed(2)}
+              </span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAssortedBoxItem(null);
+                    setAssortedSelections({});
+                  }}
+                  className="rounded-xl border border-purple-200 px-4 py-2 text-sm font-semibold text-purple-900 hover:bg-purple-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={addAssortedBoxToCart}
+                  disabled={
+                    Object.keys(assortedSelections).length !==
+                    getAssortedBoxSize(assortedBoxItem, subcategories)
+                  }
+                  className="rounded-xl bg-purple-700 px-4 py-2 text-sm font-semibold text-white hover:bg-purple-600 disabled:cursor-not-allowed disabled:bg-slate-300"
+                >
+                  Add assorted box
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
       )}
 
       {/* ========================================================================
@@ -7958,7 +8295,20 @@ export default function App() {
                     <input
                       type="text"
                       required
-                      placeholder="e.g., Medium, Large, Glass, Box etc"
+                      inputMode={
+                        subcategories.find(
+                          (subcategory) => subcategory.id === newItemSubcategory
+                        )?.name.trim().toLowerCase() === 'assorted box'
+                          ? 'numeric'
+                          : undefined
+                      }
+                      placeholder={
+                        subcategories.find(
+                          (subcategory) => subcategory.id === newItemSubcategory
+                        )?.name.trim().toLowerCase() === 'assorted box'
+                          ? 'Number of flavours, e.g. 4'
+                          : 'e.g., Medium, Large, Glass, Box etc'
+                      }
                       value={newItemName}
                       onChange={(e) => setNewItemName(e.target.value)}
                       className="w-full bg-[#FAF8F5] border border-purple-100 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-purple-500 focus:bg-white"
@@ -8351,6 +8701,13 @@ export default function App() {
                                                   categories={categories}
                                                   shops={shops}
                                                   isBilled={billedItemIds.has(it.id)}
+                                                  isAssortedBox={subcategories.some(
+                                                    (subcategory) =>
+                                                      String(subcategory.id) ===
+                                                        String(it.subcategory_id) &&
+                                                      subcategory.name.trim().toLowerCase() ===
+                                                        'assorted box'
+                                                  )}
                                                   typeCount={typeCount}
                                                   onDraftChange={handleMenuItemDraftChange}
                                                   onDeleteItem={handleDeleteCatalogItem}

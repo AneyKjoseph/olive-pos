@@ -10,6 +10,7 @@ export default function MenuItemEditor({
   categories = [],
   shops = [],
   isBilled = false,
+  isAssortedBox = false,
   typeCount = 0,
   onDraftChange,
   onDeleteItem
@@ -106,6 +107,9 @@ export default function MenuItemEditor({
         type="text"
         value={typeName}
         onChange={(e) => setTypeName(e.target.value)}
+        inputMode={isAssortedBox ? 'numeric' : undefined}
+        aria-label={isAssortedBox ? 'Assorted box size' : 'Item type name'}
+        title={isAssortedBox ? 'Enter the number of flavours in this box' : undefined}
         className="w-24 bg-white border border-purple-200 rounded px-2 py-1 text-sm font-bold text-slate-900 focus:outline-none focus:border-purple-600"
       />
       <span
