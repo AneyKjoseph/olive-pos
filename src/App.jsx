@@ -114,6 +114,25 @@ const BILL_SALES_CHANNELS = [
   { id: 'zomato', label: 'Zomato' },
   { id: 'swiggy', label: 'Swiggy' }
 ];
+const createEmptyAnalyticsData = () => ({
+  filteredBillCount: 0,
+  channelRows: BILL_SALES_CHANNELS.map((channel) => ({
+    ...channel,
+    billCount: 0,
+    totalSales: 0
+  })),
+  categoryRows: [],
+  shopRows: [],
+  allShopsCombinedSales: 0,
+  allShopsCombinedCash: 0,
+  allShopsCombinedUpi: 0,
+  totalCashSales: 0,
+  totalUpiSales: 0,
+  grandTotalSales: 0,
+  grandTotalExpense: 0,
+  grandNetRevenue: 0,
+  totalAllShopsStock: 0
+});
 const getBillSalesChannel = (bill) =>
   BILL_SALES_CHANNELS.some((channel) => channel.id === bill?.sales_channel)
     ? bill.sales_channel
@@ -369,12 +388,17 @@ export default function App() {
   // Admin Sales Analytics & Generated Bills Tab Filters
   const [salesReportPeriod, setSalesReportPeriod] = useState('daily');
   const [analyticsDate, setAnalyticsDate] = useState(() => {
-    const now = new Date();
-    const yyyy = now.getFullYear();
-    const mm = String(now.getMonth() + 1).padStart(2, '0');
-    const dd = String(now.getDate()).padStart(2, '0');
-    return `${yyyy}-${mm}-${dd}`;
+    return getLocalDateStr();
   });
+  const [analyticsStartDate, setAnalyticsStartDate] = useState(() => {
+    const startDate = new Date();
+    startDate.setDate(startDate.getDate() - 6);
+    return getLocalDateStr(startDate);
+  });
+  const [analyticsEndDate, setAnalyticsEndDate] = useState(() => getLocalDateStr());
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState('');
+  const [analyticsData, setAnalyticsData] = useState(createEmptyAnalyticsData);
   const [billDateFilter, setBillDateFilter] = useState(() => {
     const now = new Date();
     const yyyy = now.getFullYear();
@@ -447,30 +471,36 @@ export default function App() {
       return;
     }
     try {
-      const categoriesPromise = supabase.request('categories?select=*&order=name.asc');
+      const categoriesPromise = supabase.request(
+        'categories?select=id,name,expense_percentage&order=name.asc'
+      );
       const itemsPromise = supabase.request(
         'items?select=id,name,category_id,subcategory_id,price,stock,is_displayed,available_shop_ids,updated_at&order=name.asc'
       );
-      const billsPromise = supabase.request('bills?select=*&order=created_at.desc&limit=500');
+      const billsPromise = supabase.request(
+        'bills?select=id,bill_number,total_amount,payment_method,sales_channel,shop_id,created_at,cash_amount,upi_amount&order=created_at.desc&limit=500'
+      );
       const billItemsPromise = supabase.request(
-        'bill_items?select=*&order=created_at.desc&limit=2500'
+        'bill_items?select=id,bill_id,item_id,item_name,category_name,subcategory_name,quantity,unit_price,subtotal&order=created_at.desc&limit=2500'
       );
 
       const subcategoriesPromise = supabase
-        .request('subcategories?select=*&order=name.asc')
+        .request('subcategories?select=id,category_id,name&order=name.asc')
         .catch(() => null);
-      const shopsPromise = supabase.request('shops?select=*&order=name.asc').catch(() => null);
+      const shopsPromise = supabase
+        .request('shops?select=id,name,sales_profile_name,location&order=name.asc')
+        .catch(() => null);
       const shopStocksPath =
         currentLoggedInUser?.role === 'shop-admin' && currentLoggedInUser.shop_id
-          ? `shop_stocks?select=*&shop_id=eq.${encodeURIComponent(currentLoggedInUser.shop_id)}`
-          : 'shop_stocks?select=*';
+          ? `shop_stocks?select=id,shop_id,item_id,stock&shop_id=eq.${encodeURIComponent(currentLoggedInUser.shop_id)}`
+          : 'shop_stocks?select=id,shop_id,item_id,stock';
       const shopStocksPromise = supabase.request(shopStocksPath).catch(() => null);
       const isCurrentUserShopAdmin = currentLoggedInUser?.role === 'shop-admin';
       const shopCategoryExpensesPromise = supabase
-        .request('shop_category_expenses?select=*')
+        .request('shop_category_expenses?select=id,shop_id,category_id,expense_percentage')
         .catch(() => null);
       const usersPromise = supabase
-        .request('app_users?select=*&order=created_at.asc')
+        .request('app_users?select=id,username,password,role,shop_id&order=created_at.asc')
         .catch(() => null);
       const ordersPromise = supabase
         .request(
@@ -802,7 +832,9 @@ export default function App() {
     try {
       let usersList = dbUsers;
       if (supabase.isConfigured()) {
-        const freshUsers = await supabase.request('app_users?select=*&order=created_at.asc');
+        const freshUsers = await supabase.request(
+          'app_users?select=id,username,password,role,shop_id&order=created_at.asc'
+        );
         if (freshUsers) {
           usersList = freshUsers;
           setDbUsers(freshUsers);
@@ -3224,23 +3256,8 @@ export default function App() {
     }
   };
 
-  // Helper to resolve effective expense % for a given category and optional shop
-  const getCategoryExpenseRate = (categoryId, categoryName, shopId = null) => {
-    const catObj =
-      categories.find((c) => c.id === categoryId) ||
-      categories.find((c) => c.name.toLowerCase() === (categoryName || '').toLowerCase());
-    if (!catObj) return 0;
-    if (shopId && shopId !== 'ALL' && shopId !== 'DEFAULT') {
-      const override = shopCategoryExpenses.find(
-        (sce) => sce.shop_id === shopId && sce.category_id === catObj.id
-      );
-      if (override !== undefined) return Number(override.expense_percentage) || 0;
-    }
-    return Number(catObj.expense_percentage) || 0;
-  };
-
   // ============================================================================
-  // DAILY & WEEKLY CATEGORY-WISE & SHOP-WISE SALES + STOCK ANALYTICS
+  // DAILY, LAST-7-DAYS & DATE-RANGE SALES ANALYTICS
   // ============================================================================
   const getBillPaymentAmounts = (bill) => {
     const total = Number(bill.total_amount) || 0;
@@ -3258,194 +3275,95 @@ export default function App() {
 
   const isAllShopsAnalyticsSelected = isAdmin && effectiveAnalyticsShopId === 'ALL';
 
-  const analyticsData = useMemo(() => {
-    const baseDate = analyticsDate
-      ? (() => {
-          const [y, m, d] = analyticsDate.split('-').map(Number);
-          return new Date(y, m - 1, d);
-        })()
-      : new Date();
-    const startOfSelectedDay = new Date(
-      baseDate.getFullYear(),
-      baseDate.getMonth(),
-      baseDate.getDate()
-    );
-    const endOfSelectedDay = new Date(
-      baseDate.getFullYear(),
-      baseDate.getMonth(),
-      baseDate.getDate() + 1
-    );
-    const sevenDaysStart = new Date(startOfSelectedDay);
-    sevenDaysStart.setDate(startOfSelectedDay.getDate() - 6);
+  const analyticsRange = useMemo(() => {
+    if (salesReportPeriod === 'daily') {
+      return { startDate: analyticsDate, endDate: analyticsDate };
+    }
+    if (salesReportPeriod === 'weekly') {
+      if (!analyticsDate) return { startDate: '', endDate: '' };
+      const startDate = new Date(`${analyticsDate}T00:00:00`);
+      startDate.setDate(startDate.getDate() - 6);
+      return { startDate: getLocalDateStr(startDate), endDate: analyticsDate };
+    }
+    return { startDate: analyticsStartDate, endDate: analyticsEndDate };
+  }, [salesReportPeriod, analyticsDate, analyticsStartDate, analyticsEndDate]);
 
-    const isBillInSelectedRange = (createdAt) => {
-      const billDate = new Date(createdAt);
-      if (salesReportPeriod === 'daily') {
-        return billDate >= startOfSelectedDay && billDate < endOfSelectedDay;
+  useEffect(() => {
+    if (!isAdminAuthenticated) return undefined;
+
+    const { startDate, endDate } = analyticsRange;
+    if (!startDate || !endDate) {
+      setAnalyticsData(createEmptyAnalyticsData());
+      setAnalyticsError('Select both a start date and an end date.');
+      setAnalyticsLoading(false);
+      return undefined;
+    }
+    if (startDate > endDate) {
+      setAnalyticsData(createEmptyAnalyticsData());
+      setAnalyticsError('Start date must be on or before the end date.');
+      setAnalyticsLoading(false);
+      return undefined;
+    }
+    if (!supabase.isConfigured()) {
+      setAnalyticsData(createEmptyAnalyticsData());
+      setAnalyticsError('Configure Supabase to load sales analytics.');
+      setAnalyticsLoading(false);
+      return undefined;
+    }
+
+    let isCurrentRequest = true;
+    const loadAnalytics = async () => {
+      setAnalyticsLoading(true);
+      setAnalyticsError('');
+      try {
+        const selectedShopId =
+          effectiveAnalyticsShopId && effectiveAnalyticsShopId !== 'ALL'
+            ? effectiveAnalyticsShopId
+            : null;
+        const result = await supabase.request('rpc/get_sales_analytics', {
+          method: 'POST',
+          body: JSON.stringify({
+            p_start_date: startDate,
+            p_end_date: endDate,
+            p_shop_id: selectedShopId,
+            p_visible_shop_id: isShopAdmin ? currentLoggedInUser?.shop_id || null : null,
+            p_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+          })
+        });
+        if (
+          !result ||
+          !Array.isArray(result.channelRows) ||
+          !Array.isArray(result.categoryRows) ||
+          !Array.isArray(result.shopRows)
+        ) {
+          throw new Error('The analytics function returned an invalid response.');
+        }
+        if (isCurrentRequest) setAnalyticsData(result);
+      } catch (err) {
+        console.error('Failed to load sales analytics:', err);
+        if (isCurrentRequest) {
+          setAnalyticsData(createEmptyAnalyticsData());
+          const message = err instanceof Error ? err.message : String(err);
+          setAnalyticsError(
+            `Unable to load sales analytics: ${message}. Ensure get_sales_analytics is installed using supabase_sales_analytics_function.sql.`
+          );
+        }
+      } finally {
+        if (isCurrentRequest) setAnalyticsLoading(false);
       }
-      return billDate >= sevenDaysStart && billDate < endOfSelectedDay;
     };
 
-    const filteredBills = bills.filter((bill) => {
-      const matchesDate = isBillInSelectedRange(bill.created_at);
-      if (!matchesDate) return false;
-      if (isShopAdmin) {
-        return bill.shop_id === currentLoggedInUser?.shop_id;
-      }
-      if (effectiveAnalyticsShopId && effectiveAnalyticsShopId !== 'ALL') {
-        return bill.shop_id === effectiveAnalyticsShopId;
-      }
-      return true;
-    });
-
-    const channelRows = BILL_SALES_CHANNELS.map((channel) => {
-      const channelBills = filteredBills.filter(
-        (bill) => getBillSalesChannel(bill) === channel.id
-      );
-      return {
-        ...channel,
-        billCount: channelBills.length,
-        totalSales: channelBills.reduce(
-          (sum, bill) => sum + (Number(bill.total_amount) || 0),
-          0
-        )
-      };
-    });
-
-    const categoryStatsMap = {};
-    categories.forEach((cat) => {
-      const effectiveRate = getCategoryExpenseRate(cat.id, cat.name, effectiveAnalyticsShopId);
-      categoryStatsMap[cat.name] = {
-        categoryId: cat.id,
-        categoryName: cat.name,
-        expensePercentage: effectiveRate,
-        totalSales: 0,
-        unitsSold: 0,
-        expenseAmount: 0,
-        netAfterExpense: 0
-      };
-    });
-
-    filteredBills.forEach((bill) => {
-      (bill.items || []).forEach((line) => {
-        const catName = line.category_name || 'Uncategorized';
-        if (!categoryStatsMap[catName]) {
-          categoryStatsMap[catName] = {
-            categoryId: null,
-            categoryName: catName,
-            expensePercentage: 0,
-            totalSales: 0,
-            unitsSold: 0,
-            expenseAmount: 0,
-            netAfterExpense: 0
-          };
-        }
-        const lineSub = Number(line.subtotal) || 0;
-        const lineRate = getCategoryExpenseRate(
-          categoryStatsMap[catName].categoryId,
-          catName,
-          effectiveAnalyticsShopId !== 'ALL' ? effectiveAnalyticsShopId : bill.shop_id
-        );
-        categoryStatsMap[catName].totalSales += lineSub;
-        categoryStatsMap[catName].unitsSold += Number(line.quantity) || 0;
-        categoryStatsMap[catName].expenseAmount += (lineSub * lineRate) / 100;
-      });
-    });
-
-    const categoryRows = Object.values(categoryStatsMap).map((row) => {
-      const effectivePct =
-        effectiveAnalyticsShopId === 'ALL' && row.totalSales > 0
-          ? Number(((row.expenseAmount / row.totalSales) * 100).toFixed(2))
-          : row.expensePercentage;
-      return {
-        ...row,
-        expensePercentage: effectivePct,
-        netAfterExpense: row.totalSales - row.expenseAmount
-      };
-    });
-
-    const visibleShopsList = isShopAdmin
-      ? shops.filter((s) => s.id === currentLoggedInUser?.shop_id)
-      : shops;
-
-    const shopRows = visibleShopsList.map((shop) => {
-      const shopPeriodBills = bills.filter((b) => {
-        const matchesDate = isBillInSelectedRange(b.created_at);
-        return matchesDate && b.shop_id === shop.id;
-      });
-      const totalSales = shopPeriodBills.reduce(
-        (s, b) => s + (Number(b.total_amount) || 0),
-        0
-      );
-      const cashSales = shopPeriodBills.reduce(
-        (s, b) => s + getBillPaymentAmounts(b).cash,
-        0
-      );
-      const upiSales = shopPeriodBills.reduce(
-        (s, b) => s + getBillPaymentAmounts(b).upi,
-        0
-      );
-      const totalStockUnits = shopStocks
-        .filter((ss) => ss.shop_id === shop.id)
-        .reduce((s, ss) => s + (Number(ss.stock) || 0), 0);
-
-      return {
-        shopId: shop.id,
-        shopName: shop.name,
-        salesProfileName: shop.sales_profile_name,
-        location: shop.location,
-        billCount: shopPeriodBills.length,
-        totalSales,
-        cashSales,
-        upiSales,
-        totalStockUnits
-      };
-    });
-
-    const totalCashSales = filteredBills.reduce(
-      (s, b) => s + getBillPaymentAmounts(b).cash,
-      0
-    );
-    const totalUpiSales = filteredBills.reduce(
-      (s, b) => s + getBillPaymentAmounts(b).upi,
-      0
-    );
-    const allShopsCombinedSales = shopRows.reduce((s, r) => s + r.totalSales, 0);
-    const allShopsCombinedCash = shopRows.reduce((s, r) => s + r.cashSales, 0);
-    const allShopsCombinedUpi = shopRows.reduce((s, r) => s + r.upiSales, 0);
-    const grandTotalSales = categoryRows.reduce((s, r) => s + r.totalSales, 0);
-    const grandTotalExpense = categoryRows.reduce((s, r) => s + r.expenseAmount, 0);
-    const totalAllShopsStock = shopStocks.reduce(
-      (s, ss) => s + (Number(ss.stock) || 0),
-      0
-    );
-
-    return {
-      filteredBills,
-      channelRows,
-      categoryRows,
-      shopRows,
-      allShopsCombinedSales,
-      allShopsCombinedCash,
-      allShopsCombinedUpi,
-      totalCashSales,
-      totalUpiSales,
-      grandTotalSales,
-      grandTotalExpense,
-      grandNetRevenue: grandTotalSales - grandTotalExpense,
-      totalAllShopsStock
+    loadAnalytics();
+    return () => {
+      isCurrentRequest = false;
     };
   }, [
-    bills,
-    categories,
-    shops,
-    shopStocks,
-    shopCategoryExpenses,
-    salesReportPeriod,
-    analyticsDate,
+    isAdminAuthenticated,
+    analyticsRange,
     effectiveAnalyticsShopId,
     isShopAdmin,
-    currentLoggedInUser
+    currentLoggedInUser?.shop_id,
+    supabase
   ]);
 
   // Unified Stock Management Data (Merges Stock Alerts + Stock Update + Current Stock at a Glance)
@@ -6178,20 +6096,52 @@ export default function App() {
                   <p className="text-sm text-slate-500">
                     {salesReportPeriod === 'daily'
                       ? `Sales breakdown for ${analyticsDate || 'today'}`
-                      : `7-day sales overview ending ${analyticsDate || 'today'}`}
+                      : salesReportPeriod === 'weekly'
+                      ? `7-day sales overview ending ${analyticsDate || 'today'}`
+                      : `Sales overview from ${analyticsStartDate} to ${analyticsEndDate}`}
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2.5 self-start">
-                  <div className="flex items-center gap-1.5 bg-white border border-purple-200 rounded-xl px-3 py-2 shadow-xs">
-                    <Calendar className="w-4 h-4 text-purple-600" />
-                    <input
-                      type="date"
-                      value={analyticsDate}
-                      onChange={(e) => setAnalyticsDate(e.target.value)}
-                      className="bg-transparent text-xs sm:text-sm font-semibold text-purple-950 focus:outline-none"
-                    />
-                  </div>
+                  {salesReportPeriod === 'custom' ? (
+                    <>
+                      <label className="flex items-center gap-1.5 bg-white border border-purple-200 rounded-xl px-3 py-2 shadow-xs">
+                        <Calendar className="w-4 h-4 text-purple-600" />
+                        <span className="text-xs font-semibold text-slate-500">From</span>
+                        <input
+                          type="date"
+                          aria-label="Analytics start date"
+                          value={analyticsStartDate}
+                          max={analyticsEndDate}
+                          onChange={(e) => setAnalyticsStartDate(e.target.value)}
+                          className="min-w-0 bg-transparent text-xs sm:text-sm font-semibold text-purple-950 focus:outline-none"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1.5 bg-white border border-purple-200 rounded-xl px-3 py-2 shadow-xs">
+                        <Calendar className="w-4 h-4 text-purple-600" />
+                        <span className="text-xs font-semibold text-slate-500">To</span>
+                        <input
+                          type="date"
+                          aria-label="Analytics end date"
+                          value={analyticsEndDate}
+                          min={analyticsStartDate}
+                          onChange={(e) => setAnalyticsEndDate(e.target.value)}
+                          className="min-w-0 bg-transparent text-xs sm:text-sm font-semibold text-purple-950 focus:outline-none"
+                        />
+                      </label>
+                    </>
+                  ) : (
+                    <label className="flex items-center gap-1.5 bg-white border border-purple-200 rounded-xl px-3 py-2 shadow-xs">
+                      <Calendar className="w-4 h-4 text-purple-600" />
+                      <input
+                        type="date"
+                        aria-label="Analytics date"
+                        value={analyticsDate}
+                        onChange={(e) => setAnalyticsDate(e.target.value)}
+                        className="bg-transparent text-xs sm:text-sm font-semibold text-purple-950 focus:outline-none"
+                      />
+                    </label>
+                  )}
 
                   <div className="inline-flex bg-white p-1 rounded-xl border border-purple-100 shadow-xs">
                     <button
@@ -6214,11 +6164,35 @@ export default function App() {
                       }`}
                     >
                       <TrendingUp className="w-4 h-4" />
-                      Weekly View (7 Days)
+                      Last 7 Days
+                    </button>
+                    <button
+                      onClick={() => setSalesReportPeriod('custom')}
+                      className={`flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-all ${
+                        salesReportPeriod === 'custom'
+                          ? 'bg-purple-700 text-white'
+                          : 'text-slate-600 hover:text-purple-900'
+                      }`}
+                    >
+                      Custom Period
                     </button>
                   </div>
                 </div>
               </div>
+
+              {analyticsError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+                >
+                  {analyticsError}
+                </div>
+              )}
+              {analyticsLoading && (
+                <p role="status" className="text-xs font-medium text-slate-500">
+                  Updating analytics…
+                </p>
+              )}
 
               {/* Top Summary Cards */}
               <div
@@ -6238,7 +6212,7 @@ export default function App() {
                     ₹{analyticsData.grandTotalSales.toFixed(2)}
                   </div>
                   <p className="text-xs text-slate-500 mt-1">
-                    {analyticsData.filteredBills.length} bills generated in the selected period
+                    {analyticsData.filteredBillCount} bills generated in the selected period
                   </p>
                   <div className="flex flex-wrap items-center gap-2 mt-2.5 pt-2.5 border-t border-purple-50 text-xs font-semibold">
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FAF8F5] border border-purple-100 text-purple-900">
