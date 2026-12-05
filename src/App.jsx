@@ -504,7 +504,7 @@ export default function App() {
         .catch(() => null);
       const ordersPromise = supabase
         .request(
-          'orders?select=id,order_ref,order_type,customer_name,contact_phone,order_date,order_time,cake_flavor,cake_size,theme_specs,wishes_on_cake,total_amount,advance_paid,balance_due,status,shop_id,advance_bill_id,created_at&order=order_date.asc,created_at.desc'
+          'orders?select=id,order_ref,order_type,customer_name,contact_phone,order_date,order_time,cake_flavor,cake_size,theme_specs,design_image_url,wishes_on_cake,total_amount,advance_paid,balance_due,status,shop_id,advance_bill_id,created_at&order=order_date.asc,created_at.desc'
         )
         .catch(() => null);
 
@@ -6623,6 +6623,13 @@ export default function App() {
                                   <p className="text-xs text-purple-900 bg-purple-50/70 border border-purple-100 rounded-lg px-2 py-1 mt-1.5">
                                     <span className="font-bold">Design:</span> {order.theme_specs}
                                   </p>
+                                )}
+                                {isTheme && order.design_image_url && (
+                                  <img
+                                    src={order.design_image_url}
+                                    alt="Cake design reference"
+                                    className="mt-2 h-24 w-24 rounded-lg border border-purple-200 object-cover"
+                                  />
                                 )}
                               </td>
 
