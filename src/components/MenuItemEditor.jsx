@@ -10,11 +10,14 @@ export default function MenuItemEditor({
   categories = [],
   shops = [],
   isBilled = false,
+  canEditBilledItems = false,
   isAssortedBox = false,
   typeCount = 0,
   onDraftChange,
   onDeleteItem
 }) {
+  const isCategoryLocked = isBilled && !canEditBilledItems;
+  const isItemLocked = isBilled && !canEditBilledItems;
   const [typeName, setTypeName] = useState(item.name);
   const [price, setPrice] = useState(item.price);
   const [categoryId, setCategoryId] = useState(item.category_id || '');
@@ -47,7 +50,7 @@ export default function MenuItemEditor({
     Number(price) !== Number(item.price) ||
     isDisplayed !== (item.is_displayed !== false) ||
     !areShopIdsEqual(availableShopIds, currentAvailableShopIds) ||
-    (!isBilled && categoryId !== (item.category_id || ''));
+    (!isCategoryLocked && categoryId !== (item.category_id || ''));
 
   useEffect(() => {
     setTypeName(item.name);
@@ -124,15 +127,15 @@ export default function MenuItemEditor({
       </span>
       <select
         value={categoryId}
-        disabled={isBilled}
+        disabled={isCategoryLocked}
         onChange={(e) => setCategoryId(e.target.value)}
         title={
-          isBilled
+          isCategoryLocked
             ? 'Category is locked because this item already has billed records'
-            : 'Change category for this unbilled item'
+            : 'Change category for this item'
         }
         className={`max-w-[115px] rounded px-1.5 py-1 text-xs font-semibold border focus:outline-none ${
-          isBilled
+          isCategoryLocked
             ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
             : 'bg-white border-purple-200 text-purple-900 focus:border-purple-600 cursor-pointer'
         }`}
@@ -194,15 +197,15 @@ export default function MenuItemEditor({
       {onDeleteItem && (
         <button
           type="button"
-          disabled={isBilled}
+          disabled={isItemLocked}
           onClick={() => onDeleteItem(item)}
           title={
-            isBilled
+            isItemLocked
               ? 'Cannot delete item because it already exists in generated bills'
               : `Delete item "${item.name}"`
           }
           className={`p-1 rounded transition-colors ${
-            isBilled
+            isItemLocked
               ? 'text-slate-300 cursor-not-allowed'
               : 'text-rose-600 hover:bg-rose-100 cursor-pointer'
           }`}

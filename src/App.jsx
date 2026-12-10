@@ -2392,9 +2392,41 @@ export default function App() {
     }
   };
 
-  const handleSettleOrderDue = async (order, payMethod, splitCash, splitUpi) => {
+  const handleSettleOrderDue = async (
+    order,
+    payMethod,
+    splitCash,
+    splitUpi,
+    stockItemId = null
+  ) => {
     const dueAmount = Number(order.balance_due) || 0;
     if (dueAmount <= 0) return false;
+
+    const targetShopId = order.shop_id || activeShopId || null;
+    const stockItem = stockItemId
+      ? items.find((item) => String(item.id) === String(stockItemId))
+      : null;
+    const stockAllocation = stockItem && targetShopId
+      ? shopStocks.find(
+          (stock) =>
+            String(stock.shop_id) === String(targetShopId) &&
+            String(stock.item_id) === String(stockItem.id)
+        )
+      : null;
+    if (stockItemId) {
+      const availableStock = targetShopId
+        ? Number(stockAllocation?.stock) || 0
+        : Number(stockItem?.stock) || 0;
+      if (!stockItem || availableStock < 1) {
+        showToast(
+          stockItem
+            ? `Not enough stock for "${stockItem.name}" in this shop.`
+            : 'The selected stock item could not be found.',
+          'error'
+        );
+        return false;
+      }
+    }
 
     let finalPayMethod = payMethod || 'Cash';
     let cashAmount = finalPayMethod === 'Cash' ? Number(dueAmount.toFixed(2)) : 0;
@@ -2422,7 +2454,6 @@ export default function App() {
 
     const timestamp = new Date().toISOString();
     const billNumber = `INV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const targetShopId = order.shop_id || activeShopId || null;
     const lineItem = {
       item_name: `Order Balance - ${order.order_ref}`,
       category_name: 'Orders',
@@ -2459,6 +2490,26 @@ export default function App() {
             }
           ])
         });
+
+        if (stockItemId) {
+          if (targetShopId && stockAllocation) {
+            await supabase.request(`shop_stocks?id=eq.${stockAllocation.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                stock: Math.max(0, Number(stockAllocation.stock) - 1),
+                updated_at: timestamp
+              })
+            });
+          } else if (stockItem) {
+            await supabase.request(`items?id=eq.${stockItem.id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                stock: Math.max(0, Number(stockItem.stock) - 1),
+                updated_at: timestamp
+              })
+            });
+          }
+        }
 
         if (isOrdersTableAvailable) {
           await supabase.request(`orders?id=eq.${order.id}`, {
@@ -2510,6 +2561,25 @@ export default function App() {
           items: [lineItem]
         };
         setBills((prev) => [localBill, ...prev]);
+        if (stockItemId && stockItem) {
+          if (targetShopId && stockAllocation) {
+            setShopStocks((prev) =>
+              prev.map((allocation) =>
+                allocation.id === stockAllocation.id
+                  ? { ...allocation, stock: Math.max(0, Number(allocation.stock) - 1) }
+                  : allocation
+              )
+            );
+          } else if (!targetShopId) {
+            setItems((prev) =>
+              prev.map((item) =>
+                String(item.id) === String(stockItem.id)
+                  ? { ...item, stock: Math.max(0, Number(item.stock) - 1) }
+                  : item
+              )
+            );
+          }
+        }
         setOrders((prev) => {
           const updated = prev.map((o) =>
             o.id === order.id
@@ -2753,7 +2823,7 @@ export default function App() {
     }
   }, [newItemCategory, newItemSubcategory, newItemName, items]);
 
-  // Track which items already exist in generated bills so their category stays protected
+  // Track which items already exist in generated bills.
   const billedItemIds = useMemo(() => {
     const ids = new Set();
     bills.forEach((bill) => {
@@ -2782,7 +2852,9 @@ export default function App() {
     const targetItem = items.find((i) => i.id === itemId);
     const isItemBilled = billedItemIds.has(itemId);
     const finalCategoryId =
-      isItemBilled && targetItem ? targetItem.category_id : newCategoryId || targetItem?.category_id;
+      isItemBilled && !isSuperAdmin && targetItem
+        ? targetItem.category_id
+        : newCategoryId || targetItem?.category_id;
     const cleanSubcatId =
       finalCategoryId === targetItem?.category_id ? newSubcategoryId || null : null;
     let cleanTypeName = (newTypeName ?? targetItem?.name ?? '').trim() || targetItem?.name;
@@ -2805,7 +2877,13 @@ export default function App() {
       cleanTypeName = String(boxSize);
     }
 
-    if (isItemBilled && newCategoryId && targetItem && newCategoryId !== targetItem.category_id) {
+    if (
+      isItemBilled &&
+      !isSuperAdmin &&
+      newCategoryId &&
+      targetItem &&
+      newCategoryId !== targetItem.category_id
+    ) {
       showToast('Category cannot be changed for billed items. Only price/name can be updated.', 'error');
       return false;
     }
@@ -2912,14 +2990,14 @@ export default function App() {
     }
   };
 
-  // Delete a single Item (Type / Product) if it is not referenced in any generated bill
+  // Delete a single Item (Type / Product). Super Admin may edit or delete billed items.
   const handleDeleteCatalogItem = async (item) => {
     if (!isSuperAdmin) {
       showToast('Only a Super Admin can edit the menu.', 'error');
       return;
     }
     if (!item?.id) return;
-    if (billedItemIds.has(item.id)) {
+    if (billedItemIds.has(item.id) && !isSuperAdmin) {
       showToast(`Cannot delete "${item.name}" because it already exists in generated bills.`, 'error');
       return;
     }
@@ -2965,7 +3043,7 @@ export default function App() {
         )
       );
 
-    if (hasBilledSubItem) {
+    if (hasBilledSubItem && !isSuperAdmin) {
       showToast(
         `Cannot delete "${subcategory.name}" because items under it already appear in generated bills.`,
         'error'
@@ -3022,7 +3100,7 @@ export default function App() {
         )
       );
 
-    if (hasBilledCatItem) {
+    if (hasBilledCatItem && !isSuperAdmin) {
       showToast(
         `Cannot delete category "${category.name}" because it has items in generated bills.`,
         'error'
@@ -5890,6 +5968,59 @@ export default function App() {
               ) : (
                 <div className="space-y-3 max-h-[600px] overflow-y-auto pr-1">
                   {dueOrdersForView.map((order) => {
+                    const orderShopId = order.shop_id || activeShopId || null;
+                    const orderCategoryName = order.order_ref?.match(/\[([^\]]+)\]/)?.[1];
+                    const orderStockCandidates =
+                      (order.order_type || 'Regular') === 'Regular'
+                        ? items
+                            .filter((item) => {
+                              if (
+                                (item.name || '').trim().toLowerCase() !==
+                                (order.cake_size || '').trim().toLowerCase()
+                              ) {
+                                return false;
+                              }
+                              if (!isItemAvailableAtShop(item, orderShopId)) return false;
+                              if (
+                                orderCategoryName &&
+                                (categories.find(
+                                  (category) =>
+                                    String(category.id) === String(item.category_id)
+                                )?.name || '').toLowerCase() !== orderCategoryName.toLowerCase()
+                              ) {
+                                return false;
+                              }
+                              const subcategory = subcategories.find(
+                                (entry) =>
+                                  String(entry.id) === String(item.subcategory_id)
+                              );
+                              return (
+                                (subcategory?.name || '').trim().toLowerCase() ===
+                                (order.cake_flavor || '').trim().toLowerCase()
+                              );
+                            })
+                            .map((item) => {
+                              const categoryName =
+                                categories.find(
+                                  (category) =>
+                                    String(category.id) === String(item.category_id)
+                                )?.name || 'Uncategorized';
+                              const allocation = orderShopId
+                                ? shopStocks.find(
+                                    (stock) =>
+                                      String(stock.shop_id) === String(orderShopId) &&
+                                      String(stock.item_id) === String(item.id)
+                                  )
+                                : null;
+                              return {
+                                id: item.id,
+                                name: `${categoryName} · ${item.name}`,
+                                stock: orderShopId
+                                  ? Number(allocation?.stock) || 0
+                                  : Number(item.stock) || 0
+                              };
+                            })
+                        : [];
                     if (order.status !== 'Settled' && Number(order.balance_due) > 0) {
                       return (
                         <DueOrderBillRow
@@ -5897,6 +6028,7 @@ export default function App() {
                           order={order}
                           todayStr={shopOrdersSummary.todayStr}
                           onSettle={handleSettleOrderDue}
+                          stockCandidates={orderStockCandidates}
                         />
                       );
                     }
@@ -6566,7 +6698,7 @@ export default function App() {
                           <th className="py-3.5 px-4">Due Time</th>
                           <th className="py-3.5 px-4">Cake Details</th>
                           <th className="py-3.5 px-4">Writing</th>
-                          <th className="py-3.5 px-4">Customer Name</th>
+                          <th className="py-3.5 px-4">Shop / Customer</th>
                           <th className="py-3.5 px-4">Contact Phone</th>
                           <th className="py-3.5 px-4 text-right">Amount (Total / Paid / Due)</th>
                           <th className="py-3.5 px-4 text-right">Actions</th>
@@ -6592,11 +6724,6 @@ export default function App() {
                                   <Clock className="w-3 h-3" />
                                   {formatTime12Hour(order.order_time)}
                                 </span>
-                                {orderShop && (
-                                  <span className="block text-[10px] font-semibold text-slate-400 mt-1.5">
-                                    {orderShop.name}
-                                  </span>
-                                )}
                               </td>
 
                               <td data-label="Cake Details" className="py-3.5 px-4 min-w-[210px]">
@@ -6646,8 +6773,13 @@ export default function App() {
                                 )}
                               </td>
 
-                              <td data-label="Customer Name" className="py-3.5 px-4 whitespace-nowrap font-semibold text-slate-800">
-                                {order.customer_name || order.order_ref}
+                              <td data-label="Shop / Customer" className="py-3.5 px-4 min-w-[150px]">
+                                <span className="block font-semibold text-slate-800">
+                                  {orderShop?.name || 'Unassigned shop'}
+                                </span>
+                                <span className="block text-xs text-slate-500 mt-0.5">
+                                  {order.customer_name || order.order_ref}
+                                </span>
                               </td>
 
                               <td data-label="Contact Phone" className="py-3.5 px-4 whitespace-nowrap text-xs font-medium text-slate-700">
@@ -8584,15 +8716,15 @@ export default function App() {
                               </span>
                               <button
                                 type="button"
-                                disabled={categoryHasBilledItems}
+                                disabled={categoryHasBilledItems && !isSuperAdmin}
                                 onClick={() => handleDeleteCategoryGroup(cat)}
                                 title={
-                                  categoryHasBilledItems
+                                  categoryHasBilledItems && !isSuperAdmin
                                     ? `Cannot delete "${cat.name}" — it has billed items`
                                     : `Delete category "${cat.name}"`
                                 }
                                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
-                                  categoryHasBilledItems
+                                  categoryHasBilledItems && !isSuperAdmin
                                     ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
                                     : 'bg-rose-50 hover:bg-rose-100 border-rose-200 text-rose-700 cursor-pointer'
                                 }`}
@@ -8649,17 +8781,17 @@ export default function App() {
                                             {row.subcategoryObj && (
                                               <button
                                                 type="button"
-                                                disabled={subcatHasBilledItems}
+                                                disabled={subcatHasBilledItems && !isSuperAdmin}
                                                 onClick={() =>
                                                   handleDeleteSubcategoryGroup(cat, row.subcategoryObj)
                                                 }
                                                 title={
-                                                  subcatHasBilledItems
+                                                  subcatHasBilledItems && !isSuperAdmin
                                                     ? `Cannot delete "${row.flavourName}" — has billed items`
                                                     : `Delete sub-category "${row.flavourName}"`
                                                 }
                                                 className={`p-1 rounded-md border transition-colors shrink-0 ${
-                                                  subcatHasBilledItems
+                                                  subcatHasBilledItems && !isSuperAdmin
                                                     ? 'bg-slate-100 border-slate-200 text-slate-300 cursor-not-allowed'
                                                     : 'bg-rose-50 hover:bg-rose-100 border-rose-200 text-rose-600 cursor-pointer'
                                                 }`}
@@ -8682,6 +8814,7 @@ export default function App() {
                                                   categories={categories}
                                                   shops={shops}
                                                   isBilled={billedItemIds.has(it.id)}
+                                                  canEditBilledItems={isSuperAdmin}
                                                   isAssortedBox={subcategories.some(
                                                     (subcategory) =>
                                                       String(subcategory.id) ===
@@ -9197,15 +9330,24 @@ export default function App() {
 }
 
 // Inline Row Component for Settling a Due Order on its Order Date
-function DueOrderBillRow({ order, todayStr, onSettle }) {
+function DueOrderBillRow({ order, todayStr, onSettle, stockCandidates = [] }) {
   const [payMode, setPayMode] = useState('Cash');
   const [splitCash, setSplitCash] = useState('');
   const [splitUpi, setSplitUpi] = useState('');
   const [isSettling, setIsSettling] = useState(false);
+  const [deductFromStock, setDeductFromStock] = useState(false);
+  const [stockItemId, setStockItemId] = useState('');
 
   const dueAmount = Number(order.balance_due) || 0;
+  const isRegularOrder = (order.order_type || 'Regular') === 'Regular';
   const isOverdue = (order.order_date || '') < todayStr;
   const isToday = (order.order_date || '') === todayStr;
+
+  useEffect(() => {
+    if (!stockCandidates.some((item) => String(item.id) === String(stockItemId))) {
+      setStockItemId(stockCandidates.length === 1 ? String(stockCandidates[0].id) : '');
+    }
+  }, [stockCandidates, stockItemId]);
 
   const handleCashChange = (val) => {
     setSplitCash(val);
@@ -9235,7 +9377,13 @@ function DueOrderBillRow({ order, todayStr, onSettle }) {
     if (isSettling) return;
     setIsSettling(true);
     try {
-      await onSettle(order, payMode, splitCash, splitUpi);
+      await onSettle(
+        order,
+        payMode,
+        splitCash,
+        splitUpi,
+        deductFromStock ? stockItemId : null
+      );
     } finally {
       setIsSettling(false);
     }
@@ -9289,6 +9437,45 @@ function DueOrderBillRow({ order, todayStr, onSettle }) {
         </div>
       </div>
 
+      {isRegularOrder && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-purple-100/80 pt-2">
+          <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700">
+            <input
+              type="checkbox"
+              checked={deductFromStock}
+              disabled={stockCandidates.length === 0 || isSettling}
+              onChange={(event) => setDeductFromStock(event.target.checked)}
+              className="accent-purple-700"
+            />
+            Reduce from available stock
+          </label>
+          {stockCandidates.length === 0 ? (
+            <span className="text-[11px] text-slate-500">
+              No matching stock item found.
+            </span>
+          ) : stockCandidates.length === 1 ? (
+            <span className="text-[11px] text-slate-500">
+              {stockCandidates[0].name} · {stockCandidates[0].stock} available
+            </span>
+          ) : (
+            <select
+              aria-label="Stock item to deduct"
+              value={stockItemId}
+              disabled={isSettling}
+              onChange={(event) => setStockItemId(event.target.value)}
+              className="max-w-full rounded-lg border border-purple-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+            >
+              <option value="">Select stock item</option>
+              {stockCandidates.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.name} · {item.stock} available
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-purple-100/80">
         <div className="inline-flex items-center bg-white p-0.5 rounded-lg border border-purple-200">
           {['Cash', 'UPI', 'Split'].map((mode) => (
@@ -9309,7 +9496,7 @@ function DueOrderBillRow({ order, todayStr, onSettle }) {
 
         <button
           type="button"
-          disabled={isSettling}
+          disabled={isSettling || (deductFromStock && !stockItemId)}
           onClick={handleClickSettle}
           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-purple-600 to-violet-700 hover:from-purple-500 hover:to-violet-600 disabled:from-slate-200 disabled:to-slate-200 disabled:text-slate-400 text-white text-xs font-bold shadow-xs transition-all cursor-pointer disabled:cursor-not-allowed"
         >
