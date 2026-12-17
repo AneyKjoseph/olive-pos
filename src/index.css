@@ -87,6 +87,10 @@
   }
 }
 
+.print-order-receipt {
+  display: none;
+}
+
 @media print {
   @page {
     margin: 12mm;
@@ -96,8 +100,18 @@
     visibility: hidden !important;
   }
 
+  .print-order-receipt,
+  .print-order-receipt * {
+    visibility: visible !important;
+  }
+
   .print-report-root,
   .print-report-root * {
+    visibility: visible !important;
+  }
+
+  .print-order-list-root,
+  .print-order-list-root * {
     visibility: visible !important;
   }
 
@@ -111,7 +125,36 @@
     padding: 0 !important;
   }
 
+  .print-order-list-root {
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    box-shadow: none !important;
+  }
+
+  .print-order-receipt {
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    display: block !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    color: #000 !important;
+    background: #fff !important;
+  }
+
   .print-report-root .no-print {
+    display: none !important;
+  }
+
+  .print-order-list-root .no-print {
     display: none !important;
   }
 
@@ -168,5 +211,27 @@
   .print-report-root h4,
   .print-report-root p {
     color: #000 !important;
+  }
+
+  .print-order-list-root table {
+    display: table !important;
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+
+  .print-order-list-root th,
+  .print-order-list-root td {
+    border: 1px solid #444 !important;
+    background: #fff !important;
+    color: #000 !important;
+    padding: 4px 6px !important;
+  }
+
+  .print-order-receipt .break-inside-avoid {
+    break-inside: avoid;
+  }
+
+  .print-order-copy:not(:last-child) {
+    break-after: page;
   }
 }
