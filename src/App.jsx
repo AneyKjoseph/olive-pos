@@ -123,6 +123,8 @@ const createEmptyAnalyticsData = () => ({
   })),
   categoryRows: [],
   shopRows: [],
+  shopTrendRows: [],
+  categoryTrendRows: [],
   allShopsCombinedSales: 0,
   allShopsCombinedCash: 0,
   allShopsCombinedUpi: 0,
@@ -133,6 +135,10 @@ const createEmptyAnalyticsData = () => ({
   grandTotalExpense: 0,
   grandNetRevenue: 0,
   totalAllShopsStock: 0
+});
+const createEmptyAnalyticsTrendData = () => ({
+  shopTrendRows: [],
+  categoryTrendRows: []
 });
 const getBillSalesChannel = (bill) =>
   BILL_SALES_CHANNELS.some((channel) => channel.id === bill?.sales_channel)
@@ -263,6 +269,287 @@ const loadActiveSession = () => {
   }
 };
 
+const SALES_TREND_COLORS = [
+  '#6d28d9',
+  '#d97706',
+  '#059669',
+  '#2563eb',
+  '#e11d48',
+  '#0891b2',
+  '#65a30d',
+  '#9333ea'
+];
+
+function ShopSalesTrendChart({ rows, buckets, granularity }) {
+  const seriesMap = new Map();
+  rows.forEach((row) => {
+    const key = String(row.shopId ?? row.shopName);
+    if (!seriesMap.has(key)) {
+      seriesMap.set(key, { key, label: row.shopName || 'Unassigned shop', values: new Map() });
+    }
+    const series = seriesMap.get(key);
+    const dateBucket = row.bucket.slice(0, 10);
+    const bucket =
+      granularity === 'hourly'
+        ? row.bucket
+        : granularity === 'daily'
+        ? dateBucket
+        : granularity === 'monthly'
+        ? dateBucket.slice(0, 7)
+        : dateBucket.slice(0, 4);
+    series.values.set(
+      bucket,
+      (series.values.get(bucket) || 0) + (Number(row.totalSales) || 0)
+    );
+  });
+  const series = Array.from(seriesMap.values());
+
+  if (buckets.length === 0 || series.length === 0) {
+    return (
+      <div className="rounded-2xl border border-purple-100 bg-white p-5">
+        <h3 className="text-sm font-bold text-purple-950">Shop-wise Sales</h3>
+        <p className="mt-4 text-xs text-slate-400">No sales data for this period.</p>
+      </div>
+    );
+  }
+
+  const padding = { top: 18, right: 24, bottom: 46, left: 82 };
+  const width = Math.max(
+    900,
+    padding.left + padding.right + Math.max(0, buckets.length - 1) * 80
+  );
+  const height = 300;
+  const plotWidth = width - padding.left - padding.right;
+  const plotHeight = height - padding.top - padding.bottom;
+  const maxSales = series.reduce(
+    (max, entry) =>
+      buckets.reduce(
+        (seriesMax, bucket) => Math.max(seriesMax, entry.values.get(bucket) || 0),
+        max
+      ),
+    0
+  );
+  const yMax = maxSales > 0 ? maxSales : 1;
+  const y = (value) => padding.top + plotHeight - (value / yMax) * plotHeight;
+  const tickStep = Math.max(1, Math.ceil(buckets.length / 8));
+  const visibleTicks = buckets
+    .map((bucket, index) => ({ bucket, index }))
+    .filter(({ index }) => index % tickStep === 0 || index === buckets.length - 1);
+  const formatBucket = (bucket) => {
+    if (granularity === 'hourly') return bucket.slice(-5);
+    if (granularity === 'daily') return bucket.slice(5, 10);
+    if (granularity === 'monthly') return `${bucket.slice(5, 7)}/${bucket.slice(2, 4)}`;
+    return bucket;
+  };
+  const formatAmount = (value) => `₹${Math.round(value).toLocaleString('en-IN')}`;
+  const x = (index) =>
+    padding.left +
+    (buckets.length === 1 ? plotWidth / 2 : (index / (buckets.length - 1)) * plotWidth);
+
+  return (
+    <div className="min-w-0 rounded-2xl border border-purple-100 bg-white p-5">
+      <h3 className="text-sm font-bold text-purple-950">Shop-wise Sales</h3>
+      <div className="mt-3 w-full overflow-x-auto">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          role="img"
+          aria-label={`Shop-wise sales trend by ${granularity}`}
+          className="h-64"
+          style={{ width, minWidth: '100%' }}
+        >
+          {[0, 0.25, 0.5, 0.75, 1].map((fraction) => {
+            const value = yMax * fraction;
+            const gridY = y(value);
+            return (
+              <g key={fraction}>
+                <line
+                  x1={padding.left}
+                  x2={width - padding.right}
+                  y1={gridY}
+                  y2={gridY}
+                  stroke="#e9d5ff"
+                  strokeDasharray="3 4"
+                />
+                <text
+                  x={padding.left - 10}
+                  y={gridY + 4}
+                  textAnchor="end"
+                  fontSize="11"
+                  fill="#64748b"
+                >
+                  {formatAmount(value)}
+                </text>
+              </g>
+            );
+          })}
+          {series.map((entry, seriesIndex) => {
+            const points = buckets.map((bucket, index) => ({
+              x: x(index),
+              y: y(entry.values.get(bucket) || 0),
+              value: entry.values.get(bucket) || 0,
+              bucket
+            }));
+            const path = points
+              .map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x} ${point.y}`)
+              .join(' ');
+            const color = SALES_TREND_COLORS[seriesIndex % SALES_TREND_COLORS.length];
+            return (
+              <g key={entry.key}>
+                <path
+                  d={path}
+                  fill="none"
+                  stroke={color}
+                  strokeWidth="2.5"
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                />
+                {points.length <= 60 &&
+                  points.map((point) => (
+                    <circle
+                      key={point.bucket}
+                      cx={point.x}
+                      cy={point.y}
+                      r="3"
+                      fill={color}
+                    >
+                      <title>
+                        {entry.label} · {point.bucket}: {formatAmount(point.value)}
+                      </title>
+                    </circle>
+                  ))}
+              </g>
+            );
+          })}
+          {visibleTicks.map(({ bucket, index }) => (
+            <text
+              key={bucket}
+              x={x(index)}
+              y={height - 12}
+              textAnchor="middle"
+              fontSize="11"
+              fill="#64748b"
+            >
+              {formatBucket(bucket)}
+            </text>
+          ))}
+        </svg>
+      </div>
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+        {series.map((entry, index) => (
+          <span key={entry.key} className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+            <span
+              className="h-2.5 w-2.5 rounded-full"
+              style={{ backgroundColor: SALES_TREND_COLORS[index % SALES_TREND_COLORS.length] }}
+            />
+            {entry.label}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function CategorySalesPieChart({ rows }) {
+  const categoryMap = new Map();
+  rows.forEach((row) => {
+    const key = String(row.categoryId ?? row.categoryName);
+    const existing = categoryMap.get(key);
+    if (existing) {
+      existing.totalSales += Number(row.totalSales) || 0;
+    } else {
+      categoryMap.set(key, {
+        key,
+        label: row.categoryName || 'Uncategorized',
+        totalSales: Number(row.totalSales) || 0
+      });
+    }
+  });
+  const categories = Array.from(categoryMap.values())
+    .filter((category) => category.totalSales > 0)
+    .sort((a, b) => b.totalSales - a.totalSales);
+  const totalSales = categories.reduce((total, category) => total + category.totalSales, 0);
+
+  if (categories.length === 0 || totalSales <= 0) {
+    return (
+      <div className="rounded-2xl border border-purple-100 bg-white p-5">
+        <h3 className="text-sm font-bold text-purple-950">Category-wise Sales</h3>
+        <p className="mt-4 text-xs text-slate-400">No sales data for this period.</p>
+      </div>
+    );
+  }
+
+  const center = 110;
+  const radius = 96;
+  let currentAngle = -Math.PI / 2;
+  const slices = categories.map((category, index) => {
+    const angle = (category.totalSales / totalSales) * Math.PI * 2;
+    const startAngle = currentAngle;
+    const endAngle = currentAngle + angle;
+    currentAngle = endAngle;
+    const startX = center + radius * Math.cos(startAngle);
+    const startY = center + radius * Math.sin(startAngle);
+    const endX = center + radius * Math.cos(endAngle);
+    const endY = center + radius * Math.sin(endAngle);
+    const largeArc = angle > Math.PI ? 1 : 0;
+    return {
+      ...category,
+      color: SALES_TREND_COLORS[index % SALES_TREND_COLORS.length],
+      percentage: (category.totalSales / totalSales) * 100,
+      path:
+        categories.length === 1
+          ? null
+          : `M ${center} ${center} L ${startX} ${startY} A ${radius} ${radius} 0 ${largeArc} 1 ${endX} ${endY} Z`
+    };
+  });
+  const formatAmount = (value) => `₹${Math.round(value).toLocaleString('en-IN')}`;
+
+  return (
+    <div className="min-w-0 rounded-2xl border border-purple-100 bg-white p-5">
+      <h3 className="text-sm font-bold text-purple-950">Category-wise Sales</h3>
+      <div className="mt-3 grid grid-cols-1 items-center gap-4 sm:grid-cols-[230px_minmax(0,1fr)]">
+        <svg
+          viewBox="0 0 220 220"
+          role="img"
+          aria-label="Category-wise sales pie chart"
+          className="mx-auto h-56 w-56"
+        >
+          {slices.map((slice) =>
+            slice.path ? (
+              <path key={slice.key} d={slice.path} fill={slice.color} stroke="white" strokeWidth="2">
+                <title>
+                  {slice.label}: {formatAmount(slice.totalSales)} ({slice.percentage.toFixed(1)}%)
+                </title>
+              </path>
+            ) : (
+              <circle key={slice.key} cx={center} cy={center} r={radius} fill={slice.color}>
+                <title>
+                  {slice.label}: {formatAmount(slice.totalSales)} (100%)
+                </title>
+              </circle>
+            )
+          )}
+        </svg>
+        <div className="max-h-56 space-y-2 overflow-y-auto">
+          {slices.map((slice) => (
+            <div key={slice.key} className="flex items-start justify-between gap-3 text-xs">
+              <span className="inline-flex min-w-0 items-center gap-2 text-slate-600">
+                <span
+                  className="mt-0.5 h-2.5 w-2.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: slice.color }}
+                />
+                <span className="break-words">{slice.label}</span>
+              </span>
+              <span className="shrink-0 text-right font-semibold text-slate-700">
+                {formatAmount(slice.totalSales)} · {slice.percentage.toFixed(1)}%
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const initialSession = useMemo(() => loadActiveSession(), []);
 
@@ -390,8 +677,11 @@ export default function App() {
   // Admin Orders Dashboard State
   const [adminOrdersDate, setAdminOrdersDate] = useState(() => getLocalDateStr());
   const [adminOrdersShopFilter, setAdminOrdersShopFilter] = useState('ALL');
-  const [otherOrdersStartDate, setOtherOrdersStartDate] = useState('');
-  const [otherOrdersEndDate, setOtherOrdersEndDate] = useState('');
+  const [otherOrdersShopFilter, setOtherOrdersShopFilter] = useState('ALL');
+  const [otherOrdersDateMode, setOtherOrdersDateMode] = useState('today');
+  const [otherOrdersLastDays, setOtherOrdersLastDays] = useState('7');
+  const [otherOrdersStartDate, setOtherOrdersStartDate] = useState(() => getLocalDateStr());
+  const [otherOrdersEndDate, setOtherOrdersEndDate] = useState(() => getLocalDateStr());
   const [otherOrdersCategoryFilter, setOtherOrdersCategoryFilter] = useState('ALL');
   const [otherOrdersFlavorFilter, setOtherOrdersFlavorFilter] = useState('ALL');
   const [otherOrdersSort, setOtherOrdersSort] = useState('date-desc');
@@ -431,9 +721,17 @@ export default function App() {
 
   // Admin Sales Analytics & Generated Bills Tab Filters
   const [salesReportPeriod, setSalesReportPeriod] = useState('daily');
+  const [analyticsTrendGranularity, setAnalyticsTrendGranularity] = useState('auto');
+  const [analyticsTrendPeriod, setAnalyticsTrendPeriod] = useState('30');
   const [analyticsDate, setAnalyticsDate] = useState(() => {
     return getLocalDateStr();
   });
+  const [analyticsTrendStartDate, setAnalyticsTrendStartDate] = useState(() => {
+    const startDate = new Date();
+    startDate.setDate(startDate.getDate() - 29);
+    return getLocalDateStr(startDate);
+  });
+  const [analyticsTrendEndDate, setAnalyticsTrendEndDate] = useState(() => getLocalDateStr());
   const [analyticsStartDate, setAnalyticsStartDate] = useState(() => {
     const startDate = new Date();
     startDate.setDate(startDate.getDate() - 6);
@@ -443,6 +741,9 @@ export default function App() {
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState('');
   const [analyticsData, setAnalyticsData] = useState(createEmptyAnalyticsData);
+  const [analyticsTrendLoading, setAnalyticsTrendLoading] = useState(false);
+  const [analyticsTrendError, setAnalyticsTrendError] = useState('');
+  const [analyticsTrendData, setAnalyticsTrendData] = useState(createEmptyAnalyticsTrendData);
   const [billDateFilter, setBillDateFilter] = useState(() => {
     const now = new Date();
     const yyyy = now.getFullYear();
@@ -3126,8 +3427,24 @@ export default function App() {
     };
   }, [orders, adminOrdersDate, adminOrdersShopFilter, isAdmin, isShopAdmin, currentLoggedInUser]);
 
+  const otherOrdersRoleScopedOrders = useMemo(
+    () =>
+      orders.filter((order) => {
+        if (isShopAdmin) {
+          return (
+            !order.shop_id ||
+            String(order.shop_id) === String(currentLoggedInUser?.shop_id)
+          );
+        }
+        if (isAdmin && otherOrdersShopFilter !== 'ALL') {
+          return String(order.shop_id) === String(otherOrdersShopFilter);
+        }
+        return true;
+      }),
+    [orders, isAdmin, isShopAdmin, currentLoggedInUser?.shop_id, otherOrdersShopFilter]
+  );
   const otherOrdersDashboardData = useMemo(() => {
-    let matchingOrders = adminOrdersDashboardData.roleScopedOrders
+    let matchingOrders = otherOrdersRoleScopedOrders
       .map((order) => ({
         ...order,
         visibleOrderItems: getOrderItems(order).filter(
@@ -3136,14 +3453,35 @@ export default function App() {
       }))
       .filter((order) => order.visibleOrderItems.length > 0);
 
-    if (otherOrdersStartDate) {
+    const today = getLocalDateStr();
+    let startDate = '';
+    let endDate = '';
+    if (otherOrdersDateMode === 'today') {
+      startDate = today;
+      endDate = today;
+    } else if (otherOrdersDateMode === 'last-n-days') {
+      const days = Number.parseInt(otherOrdersLastDays, 10);
+      const firstDay = new Date(`${today}T00:00:00`);
+      if (Number.isInteger(days) && days > 0) {
+        firstDay.setDate(firstDay.getDate() - days + 1);
+        startDate = getLocalDateStr(firstDay);
+      } else {
+        startDate = today;
+      }
+      endDate = today;
+    } else if (otherOrdersDateMode === 'custom-range') {
+      startDate = otherOrdersStartDate;
+      endDate = otherOrdersEndDate;
+    }
+
+    if (startDate) {
       matchingOrders = matchingOrders.filter(
-        (order) => (order.order_date || '') >= otherOrdersStartDate
+        (order) => (order.order_date || '') >= startDate
       );
     }
-    if (otherOrdersEndDate) {
+    if (endDate) {
       matchingOrders = matchingOrders.filter(
-        (order) => (order.order_date || '') <= otherOrdersEndDate
+        (order) => (order.order_date || '') <= endDate
       );
     }
     if (otherOrdersCategoryFilter !== 'ALL') {
@@ -3188,7 +3526,9 @@ export default function App() {
     matchingOrders.sort(sorters[otherOrdersSort]);
     return matchingOrders;
   }, [
-    adminOrdersDashboardData.roleScopedOrders,
+    otherOrdersRoleScopedOrders,
+    otherOrdersDateMode,
+    otherOrdersLastDays,
     otherOrdersStartDate,
     otherOrdersEndDate,
     otherOrdersCategoryFilter,
@@ -3232,20 +3572,20 @@ export default function App() {
     () =>
       [
         ...new Set(
-          adminOrdersDashboardData.roleScopedOrders
+          otherOrdersRoleScopedOrders
             .flatMap((order) => getOrderItems(order))
             .filter((line) => !isCakeCategoryName(line.categoryName))
             .map((line) => line.categoryName)
             .filter(Boolean)
         )
       ].sort((a, b) => a.localeCompare(b)),
-    [adminOrdersDashboardData.roleScopedOrders]
+    [otherOrdersRoleScopedOrders]
   );
   const otherOrderFlavorOptions = useMemo(
     () =>
       [
         ...new Set(
-          adminOrdersDashboardData.roleScopedOrders
+          otherOrdersRoleScopedOrders
             .flatMap((order) => getOrderItems(order))
             .filter(
               (line) =>
@@ -3257,7 +3597,7 @@ export default function App() {
             .filter(Boolean)
         )
       ].sort((a, b) => a.localeCompare(b)),
-    [adminOrdersDashboardData.roleScopedOrders, otherOrdersCategoryFilter]
+    [otherOrdersRoleScopedOrders, otherOrdersCategoryFilter]
   );
 
   // ============================================================================
@@ -3923,6 +4263,77 @@ export default function App() {
     return { startDate: analyticsStartDate, endDate: analyticsEndDate };
   }, [salesReportPeriod, analyticsDate, analyticsStartDate, analyticsEndDate]);
 
+  const analyticsTrendRange = useMemo(() => {
+    if (analyticsTrendPeriod === 'custom') {
+      return { startDate: analyticsTrendStartDate, endDate: analyticsTrendEndDate };
+    }
+    if (analyticsTrendPeriod === 'today') {
+      return { startDate: analyticsDate, endDate: analyticsDate };
+    }
+    const endDate = getLocalDateStr();
+    const startDate = new Date(`${endDate}T00:00:00`);
+    startDate.setDate(startDate.getDate() - Number(analyticsTrendPeriod) + 1);
+    return { startDate: getLocalDateStr(startDate), endDate };
+  }, [
+    analyticsTrendPeriod,
+    analyticsTrendStartDate,
+    analyticsTrendEndDate,
+    analyticsDate
+  ]);
+
+  const isSingleDayTrendRange =
+    Boolean(analyticsTrendRange.startDate) &&
+    analyticsTrendRange.startDate === analyticsTrendRange.endDate;
+  const requestedAnalyticsTrendGranularity =
+    analyticsTrendGranularity === 'hourly' && !isSingleDayTrendRange
+      ? 'daily'
+      : analyticsTrendGranularity;
+  const activeAnalyticsTrendGranularity =
+    requestedAnalyticsTrendGranularity === 'auto'
+      ? isSingleDayTrendRange
+        ? 'hourly'
+        : 'daily'
+      : requestedAnalyticsTrendGranularity;
+
+  const analyticsTrendBuckets = useMemo(() => {
+    const { startDate, endDate } = analyticsTrendRange;
+    if (!startDate || !endDate || startDate > endDate) return [];
+    if (activeAnalyticsTrendGranularity === 'hourly') {
+      return Array.from({ length: 24 }, (_, hour) => {
+        const hourLabel = String(hour).padStart(2, '0');
+        return `${startDate} ${hourLabel}:00`;
+      });
+    }
+
+    if (activeAnalyticsTrendGranularity === 'yearly') {
+      const startYear = Number(startDate.slice(0, 4));
+      const endYear = Number(endDate.slice(0, 4));
+      return Array.from({ length: endYear - startYear + 1 }, (_, index) =>
+        String(startYear + index)
+      );
+    }
+
+    if (activeAnalyticsTrendGranularity === 'monthly') {
+      const buckets = [];
+      const currentDate = new Date(`${startDate.slice(0, 7)}-01T00:00:00`);
+      const lastMonth = endDate.slice(0, 7);
+      while (getLocalDateStr(currentDate).slice(0, 7) <= lastMonth) {
+        buckets.push(getLocalDateStr(currentDate).slice(0, 7));
+        currentDate.setMonth(currentDate.getMonth() + 1);
+      }
+      return buckets;
+    }
+
+    const buckets = [];
+    const currentDate = new Date(`${startDate}T00:00:00`);
+    const lastDate = new Date(`${endDate}T00:00:00`);
+    while (currentDate <= lastDate) {
+      buckets.push(getLocalDateStr(currentDate));
+      currentDate.setDate(currentDate.getDate() + 1);
+    }
+    return buckets;
+  }, [analyticsTrendRange, activeAnalyticsTrendGranularity]);
+
   useEffect(() => {
     if (!isAdminAuthenticated) return undefined;
 
@@ -3970,6 +4381,8 @@ export default function App() {
           !Array.isArray(result.channelRows) ||
           !Array.isArray(result.categoryRows) ||
           !Array.isArray(result.shopRows) ||
+          !Array.isArray(result.shopTrendRows) ||
+          !Array.isArray(result.categoryTrendRows) ||
           !Number.isFinite(result.totalOnlineSales)
         ) {
           throw new Error('The analytics function returned an invalid response.');
@@ -3996,6 +4409,82 @@ export default function App() {
   }, [
     isAdminAuthenticated,
     analyticsRange,
+    effectiveAnalyticsShopId,
+    isShopAdmin,
+    currentLoggedInUser?.shop_id,
+    supabase
+  ]);
+
+  useEffect(() => {
+    if (!isAdminAuthenticated) return undefined;
+
+    const { startDate, endDate } = analyticsTrendRange;
+    if (!startDate || !endDate || startDate > endDate) {
+      setAnalyticsTrendData(createEmptyAnalyticsTrendData());
+      setAnalyticsTrendError('Select a valid date range for the sales charts.');
+      setAnalyticsTrendLoading(false);
+      return undefined;
+    }
+    if (!supabase.isConfigured()) {
+      setAnalyticsTrendData(createEmptyAnalyticsTrendData());
+      setAnalyticsTrendError('Configure Supabase to load sales trends.');
+      setAnalyticsTrendLoading(false);
+      return undefined;
+    }
+
+    let isCurrentRequest = true;
+    const loadAnalyticsTrends = async () => {
+      setAnalyticsTrendLoading(true);
+      setAnalyticsTrendError('');
+      try {
+        const selectedShopId =
+          effectiveAnalyticsShopId && effectiveAnalyticsShopId !== 'ALL'
+            ? effectiveAnalyticsShopId
+            : null;
+        const result = await supabase.request('rpc/get_sales_analytics', {
+          method: 'POST',
+          body: JSON.stringify({
+            p_start_date: startDate,
+            p_end_date: endDate,
+            p_shop_id: selectedShopId,
+            p_visible_shop_id: isShopAdmin ? currentLoggedInUser?.shop_id || null : null,
+            p_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+          })
+        });
+        if (
+          !result ||
+          !Array.isArray(result.shopTrendRows) ||
+          !Array.isArray(result.categoryTrendRows)
+        ) {
+          throw new Error('The analytics function returned invalid trend data.');
+        }
+        if (isCurrentRequest) {
+          setAnalyticsTrendData({
+            shopTrendRows: result.shopTrendRows,
+            categoryTrendRows: result.categoryTrendRows
+          });
+        }
+      } catch (err) {
+        console.error('Failed to load sales trends:', err);
+        if (isCurrentRequest) {
+          setAnalyticsTrendData(createEmptyAnalyticsTrendData());
+          const message = err instanceof Error ? err.message : String(err);
+          setAnalyticsTrendError(
+            `Unable to load sales trends: ${message}. Ensure get_sales_analytics is installed using supabase_sales_analytics_function.sql.`
+          );
+        }
+      } finally {
+        if (isCurrentRequest) setAnalyticsTrendLoading(false);
+      }
+    };
+
+    loadAnalyticsTrends();
+    return () => {
+      isCurrentRequest = false;
+    };
+  }, [
+    isAdminAuthenticated,
+    analyticsTrendRange,
     effectiveAnalyticsShopId,
     isShopAdmin,
     currentLoggedInUser?.shop_id,
@@ -7220,6 +7709,90 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="rounded-2xl border border-purple-100 bg-white p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="font-bold text-purple-950 text-base">Sales by Shop and Category</h3>
+                    <p className="text-xs text-slate-500">
+                      Charts use their own date range; summary cards retain the selected reporting period.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-2 rounded-xl border border-purple-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600">
+                      <span>Chart range</span>
+                      <select
+                        aria-label="Sales chart date range"
+                        value={analyticsTrendPeriod}
+                        onChange={(event) => setAnalyticsTrendPeriod(event.target.value)}
+                        className="bg-transparent font-semibold text-purple-950 focus:outline-none"
+                      >
+                        <option value="today">Selected day</option>
+                        <option value="7">Last 7 days</option>
+                        <option value="30">Last 30 days</option>
+                        <option value="90">Last 90 days</option>
+                        <option value="365">Last 365 days</option>
+                        <option value="custom">Custom range</option>
+                      </select>
+                    </label>
+                    {analyticsTrendPeriod === 'custom' && (
+                      <>
+                        <input
+                          type="date"
+                          aria-label="Sales chart start date"
+                          value={analyticsTrendStartDate}
+                          max={analyticsTrendEndDate}
+                          onChange={(event) => setAnalyticsTrendStartDate(event.target.value)}
+                          className="rounded-xl border border-purple-200 bg-white px-3 py-2 text-xs font-semibold text-purple-950"
+                        />
+                        <input
+                          type="date"
+                          aria-label="Sales chart end date"
+                          value={analyticsTrendEndDate}
+                          min={analyticsTrendStartDate}
+                          onChange={(event) => setAnalyticsTrendEndDate(event.target.value)}
+                          className="rounded-xl border border-purple-200 bg-white px-3 py-2 text-xs font-semibold text-purple-950"
+                        />
+                      </>
+                    )}
+                    <label className="flex items-center gap-2 rounded-xl border border-purple-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600">
+                      <span>View by</span>
+                      <select
+                        aria-label="Sales chart time grouping"
+                        value={requestedAnalyticsTrendGranularity}
+                        onChange={(event) => setAnalyticsTrendGranularity(event.target.value)}
+                        className="bg-transparent font-semibold text-purple-950 focus:outline-none"
+                      >
+                        <option value="auto">Auto</option>
+                        <option value="hourly" disabled={!isSingleDayTrendRange}>
+                          Hourly (single day)
+                        </option>
+                        <option value="daily">Daily</option>
+                        <option value="monthly">Monthly</option>
+                        <option value="yearly">Yearly</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+                {analyticsTrendLoading && (
+                  <p role="status" className="text-xs font-medium text-slate-500">
+                    Updating sales charts…
+                  </p>
+                )}
+                {analyticsTrendError && (
+                  <p role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                    {analyticsTrendError}
+                  </p>
+                )}
+                <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+                  <ShopSalesTrendChart
+                    rows={analyticsTrendData.shopTrendRows}
+                    buckets={analyticsTrendBuckets}
+                    granularity={activeAnalyticsTrendGranularity}
+                  />
+                  <CategorySalesPieChart rows={analyticsTrendData.categoryTrendRows} />
+                </div>
+              </div>
+
               {/* Super Admin: Shop-Wise Sales & Total Combined Sales Summary Table */}
               {isAdmin && shops.length > 0 && (
                 <div className="bg-white border border-purple-100 shadow-xs rounded-2xl overflow-hidden">
@@ -7839,26 +8412,78 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="no-print grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              <div
+                className="no-print grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 2xl:grid-cols-7"
+              >
                 <label className="text-xs font-semibold text-slate-600">
-                  From date
-                  <input
-                    type="date"
-                    value={otherOrdersStartDate}
-                    onChange={(event) => setOtherOrdersStartDate(event.target.value)}
+                  Date range
+                  <select
+                    value={otherOrdersDateMode}
+                    onChange={(event) => setOtherOrdersDateMode(event.target.value)}
                     className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
-                  />
+                  >
+                    <option value="today">Today</option>
+                    <option value="last-n-days">Last N days</option>
+                    <option value="custom-range">Custom range</option>
+                  </select>
                 </label>
-                <label className="text-xs font-semibold text-slate-600">
-                  To date
-                  <input
-                    type="date"
-                    min={otherOrdersStartDate || undefined}
-                    value={otherOrdersEndDate}
-                    onChange={(event) => setOtherOrdersEndDate(event.target.value)}
-                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
-                  />
-                </label>
+                {otherOrdersDateMode === 'last-n-days' && (
+                  <label className="text-xs font-semibold text-slate-600">
+                    Number of days
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      required
+                      value={otherOrdersLastDays}
+                      onChange={(event) => setOtherOrdersLastDays(event.target.value)}
+                      className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
+                    />
+                  </label>
+                )}
+                {otherOrdersDateMode === 'custom-range' && (
+                  <>
+                    <label className="text-xs font-semibold text-slate-600">
+                      From date
+                      <input
+                        type="date"
+                        required
+                        max={otherOrdersEndDate || undefined}
+                        value={otherOrdersStartDate}
+                        onChange={(event) => setOtherOrdersStartDate(event.target.value)}
+                        className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
+                      />
+                    </label>
+                    <label className="text-xs font-semibold text-slate-600">
+                      To date
+                      <input
+                        type="date"
+                        required
+                        min={otherOrdersStartDate || undefined}
+                        value={otherOrdersEndDate}
+                        onChange={(event) => setOtherOrdersEndDate(event.target.value)}
+                        className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
+                      />
+                    </label>
+                  </>
+                )}
+                {isAdmin && shops.length > 0 && (
+                  <label className="text-xs font-semibold text-slate-600">
+                    Shop
+                    <select
+                      value={otherOrdersShopFilter}
+                      onChange={(event) => setOtherOrdersShopFilter(event.target.value)}
+                      className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
+                    >
+                      <option value="ALL">All shops</option>
+                      {shops.map((shop) => (
+                        <option key={shop.id} value={shop.id}>
+                          {shop.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <label className="text-xs font-semibold text-slate-600">
                   Category
                   <select
