@@ -94,6 +94,11 @@ BEGIN
   category_lines AS (
     SELECT
       b.shop_id,
+      CASE
+        WHEN p_start_date = p_end_date
+          THEN DATE_TRUNC('hour', b.created_at AT TIME ZONE p_timezone)
+        ELSE DATE_TRUNC('day', b.created_at AT TIME ZONE p_timezone)
+      END AS bucket_at,
       resolved_category.category_name,
       matched_category.id AS category_id,
       COALESCE(bi.subtotal, 0) AS subtotal,
@@ -104,8 +109,7 @@ BEGIN
     LEFT JOIN LATERAL (
       SELECT
         o.id,
-        o.category_name,
-        o.order_type
+        o.category_name
       FROM public.orders AS o
       WHERE o.shop_id IS NOT DISTINCT FROM b.shop_id
         AND (
@@ -126,25 +130,7 @@ BEGIN
       SELECT CASE
         WHEN linked_order.id IS NULL
           THEN COALESCE(NULLIF(bi.category_name, ''), 'Uncategorized')
-        WHEN LOWER(TRIM(COALESCE(NULLIF(linked_order.category_name, ''), 'cakes')))
-          IN ('cake', 'cakes')
-          THEN CASE
-            WHEN LOWER(TRIM(COALESCE(linked_order.order_type, ''))) IN
-              ('theme', 'theme cake', 'theme cakes')
-              THEN 'Theme Cakes'
-            ELSE 'Cakes'
-          END
-        WHEN LOWER(TRIM(COALESCE(linked_order.category_name, ''))) = 'theme cake'
-          THEN 'Theme Cakes'
-        ELSE COALESCE(
-          NULLIF(linked_order.category_name, ''),
-          CASE
-            WHEN LOWER(TRIM(COALESCE(linked_order.order_type, ''))) IN
-              ('theme', 'theme cake', 'theme cakes')
-              THEN 'Theme Cakes'
-            ELSE 'Cakes'
-          END
-        )
+        ELSE COALESCE(NULLIF(linked_order.category_name, ''), 'Uncategorized')
       END AS category_name
     ) AS resolved_category
     LEFT JOIN LATERAL (
@@ -263,6 +249,49 @@ BEGIN
       COALESCE(SUM(cash_sales), 0) AS cash_sales,
       COALESCE(SUM(upi_sales), 0) AS upi_sales
     FROM shop_rows
+  ),
+  shop_trend_rows AS (
+    SELECT
+      bills.bucket_at,
+      TO_CHAR(
+        bills.bucket_at,
+        CASE
+          WHEN p_start_date = p_end_date THEN 'YYYY-MM-DD HH24:MI'
+          ELSE 'YYYY-MM-DD'
+        END
+      ) AS bucket,
+      bills.shop_id,
+      COALESCE(shop.name, 'Unassigned shop') AS shop_name,
+      SUM(bills.total_amount) AS total_sales
+    FROM (
+      SELECT
+        b.shop_id,
+        b.total_amount,
+        CASE
+          WHEN p_start_date = p_end_date
+            THEN DATE_TRUNC('hour', b.created_at AT TIME ZONE p_timezone)
+          ELSE DATE_TRUNC('day', b.created_at AT TIME ZONE p_timezone)
+        END AS bucket_at
+      FROM selected_bills AS b
+    ) AS bills
+    LEFT JOIN public.shops AS shop ON shop.id = bills.shop_id
+    GROUP BY bills.bucket_at, bills.shop_id, shop.name
+  ),
+  category_trend_rows AS (
+    SELECT
+      bucket_at,
+      TO_CHAR(
+        bucket_at,
+        CASE
+          WHEN p_start_date = p_end_date THEN 'YYYY-MM-DD HH24:MI'
+          ELSE 'YYYY-MM-DD'
+        END
+      ) AS bucket,
+      category_id,
+      category_name,
+      SUM(subtotal) AS total_sales
+    FROM category_lines
+    GROUP BY bucket_at, category_id, category_name
   )
   SELECT jsonb_build_object(
     'filteredBillCount', (SELECT COUNT(*)::INTEGER FROM selected_bills),
@@ -300,6 +329,24 @@ BEGIN
         'totalStockUnits', total_stock_units
       ) ORDER BY shop_name)
       FROM shop_rows
+    ), '[]'::JSONB),
+    'shopTrendRows', COALESCE((
+      SELECT jsonb_agg(jsonb_build_object(
+        'bucket', bucket,
+        'shopId', shop_id,
+        'shopName', shop_name,
+        'totalSales', total_sales
+      ) ORDER BY bucket_at, shop_name)
+      FROM shop_trend_rows
+    ), '[]'::JSONB),
+    'categoryTrendRows', COALESCE((
+      SELECT jsonb_agg(jsonb_build_object(
+        'bucket', bucket,
+        'categoryId', category_id,
+        'categoryName', category_name,
+        'totalSales', total_sales
+      ) ORDER BY bucket_at, category_name)
+      FROM category_trend_rows
     ), '[]'::JSONB),
     'allShopsCombinedSales', (SELECT total_sales FROM shop_totals),
     'allShopsCombinedCash', (SELECT cash_sales FROM shop_totals),
