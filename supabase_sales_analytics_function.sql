@@ -94,7 +94,7 @@ BEGIN
   category_lines AS (
     SELECT
       b.shop_id,
-      COALESCE(NULLIF(bi.category_name, ''), 'Uncategorized') AS category_name,
+      resolved_category.category_name,
       matched_category.id AS category_id,
       COALESCE(bi.subtotal, 0) AS subtotal,
       COALESCE(bi.quantity, 0) AS quantity,
@@ -103,13 +103,59 @@ BEGIN
     JOIN public.bill_items AS bi ON bi.bill_id = b.id
     LEFT JOIN LATERAL (
       SELECT
+        o.id,
+        o.category_name,
+        o.order_type
+      FROM public.orders AS o
+      WHERE o.shop_id IS NOT DISTINCT FROM b.shop_id
+        AND (
+          o.advance_bill_id = b.id
+          OR o.balance_bill_id = b.id
+          OR LOWER(COALESCE(bi.item_name, '')) IN (
+            LOWER('Order Advance - ' || COALESCE(o.order_ref, '')),
+            LOWER('Order Balance - ' || COALESCE(o.order_ref, ''))
+          )
+        )
+      ORDER BY CASE
+        WHEN o.advance_bill_id = b.id OR o.balance_bill_id = b.id THEN 0
+        ELSE 1
+      END
+      LIMIT 1
+    ) AS linked_order ON TRUE
+    CROSS JOIN LATERAL (
+      SELECT CASE
+        WHEN linked_order.id IS NULL
+          THEN COALESCE(NULLIF(bi.category_name, ''), 'Uncategorized')
+        WHEN LOWER(TRIM(COALESCE(NULLIF(linked_order.category_name, ''), 'cakes')))
+          IN ('cake', 'cakes')
+          THEN CASE
+            WHEN LOWER(TRIM(COALESCE(linked_order.order_type, ''))) IN
+              ('theme', 'theme cake', 'theme cakes')
+              THEN 'Theme Cakes'
+            ELSE 'Cakes'
+          END
+        WHEN LOWER(TRIM(COALESCE(linked_order.category_name, ''))) = 'theme cake'
+          THEN 'Theme Cakes'
+        ELSE COALESCE(
+          NULLIF(linked_order.category_name, ''),
+          CASE
+            WHEN LOWER(TRIM(COALESCE(linked_order.order_type, ''))) IN
+              ('theme', 'theme cake', 'theme cakes')
+              THEN 'Theme Cakes'
+            ELSE 'Cakes'
+          END
+        )
+      END AS category_name
+    ) AS resolved_category
+    LEFT JOIN LATERAL (
+      SELECT
         c.id,
         COALESCE(sce.expense_percentage, c.expense_percentage, 0) AS effective_expense_percentage
       FROM public.categories AS c
       LEFT JOIN public.shop_category_expenses AS sce
         ON sce.category_id = c.id
         AND sce.shop_id = b.shop_id
-      WHERE LOWER(TRIM(c.name)) = LOWER(TRIM(COALESCE(NULLIF(bi.category_name, ''), 'Uncategorized')))
+      WHERE LOWER(TRIM(c.name)) = LOWER(TRIM(resolved_category.category_name))
       ORDER BY c.id
       LIMIT 1
     ) AS matched_category ON TRUE
@@ -263,6 +309,12 @@ BEGIN
     ), 0),
     'totalUpiSales', COALESCE((
       SELECT SUM(upi_sales) FROM selected_payments
+    ), 0),
+    'totalOnlineSales', COALESCE((
+      SELECT SUM(total_amount)
+      FROM selected_payments
+      WHERE normalized_channel IN ('zomato', 'swiggy')
+        OR payment_method = 'Online'
     ), 0),
     'grandTotalSales', COALESCE((
       SELECT SUM(total_sales) FROM category_sales

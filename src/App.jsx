@@ -128,6 +128,7 @@ const createEmptyAnalyticsData = () => ({
   allShopsCombinedUpi: 0,
   totalCashSales: 0,
   totalUpiSales: 0,
+  totalOnlineSales: 0,
   grandTotalSales: 0,
   grandTotalExpense: 0,
   grandNetRevenue: 0,
@@ -142,6 +143,35 @@ const getBillSalesChannelLabel = (bill) =>
   'Shop POS';
 const isPlatformSale = (bill) =>
   bill?.payment_method === 'Online' || getBillSalesChannel(bill) !== 'shop_pos';
+const isCakeCategoryName = (name) =>
+  ['cake', 'cakes', 'theme cake', 'theme cakes'].includes((name || '').trim().toLowerCase());
+const getOrderItems = (order) => {
+  if (Array.isArray(order?.order_items) && order.order_items.length > 0) {
+    return order.order_items;
+  }
+  const categoryFromRef = order?.order_ref?.match(/\[([^\]]+)\]/)?.[1];
+  const quantity = Math.max(1, Number(order?.quantity) || 1);
+  const total = Number(order?.total_amount) || 0;
+  return [
+    {
+      categoryId: order?.category_id || null,
+      categoryName:
+        order?.category_name ||
+        categoryFromRef ||
+        (order?.order_type === 'Theme' ? 'Theme Cakes' : 'Cakes'),
+      flavor: order?.cake_flavor || '',
+      itemName: order?.cake_flavor || order?.order_ref || 'Order item',
+      size: order?.cake_size || '',
+      quantity,
+      unitPrice: total / quantity,
+      subtotal: total,
+      type: order?.order_type || 'Regular',
+      themeSpecs: order?.theme_specs || null,
+      designImageUrl: order?.design_image_url || null,
+      wishes: order?.wishes_on_cake || null
+    }
+  ];
+};
 const isItemDisplayed = (item) => item?.is_displayed !== false;
 const isItemAvailableAtShop = (item, shopId) =>
   !shopId ||
@@ -332,8 +362,8 @@ export default function App() {
   // Sales POS Orders State (Accept Order + Advance Billing + Due Billing on Order Date)
   const [orders, setOrders] = useState(() => loadFallbackOrders());
   const [isOrdersTableAvailable, setIsOrdersTableAvailable] = useState(false);
+  const [ordersSyncError, setOrdersSyncError] = useState('');
   const [dueOrdersDate, setDueOrdersDate] = useState(() => getLocalDateStr());
-  const [orderTypeInput, setOrderTypeInput] = useState('Regular');
   const [orderCustomerNameInput, setOrderCustomerNameInput] = useState('');
   const [orderContactPhoneInput, setOrderContactPhoneInput] = useState('');
   const [orderDateTimeInput, setOrderDateTimeInput] = useState(() => `${getLocalDateStr()}T18:00`);
@@ -350,13 +380,27 @@ export default function App() {
   const [orderAdvancePaymentMethod, setOrderAdvancePaymentMethod] = useState('Cash');
   const [orderSplitCashAmount, setOrderSplitCashAmount] = useState('');
   const [orderSplitUpiAmount, setOrderSplitUpiAmount] = useState('');
+  const [orderLineSubcategoryId, setOrderLineSubcategoryId] = useState('');
+  const [orderLineItemId, setOrderLineItemId] = useState('');
+  const [orderLineQuantity, setOrderLineQuantity] = useState('1');
+  const [orderCustomItemSize, setOrderCustomItemSize] = useState('');
+  const [orderCustomItemPrice, setOrderCustomItemPrice] = useState('');
+  const [orderOtherDescriptionInput, setOrderOtherDescriptionInput] = useState('');
 
   // Admin Orders Dashboard State
   const [adminOrdersDate, setAdminOrdersDate] = useState(() => getLocalDateStr());
   const [adminOrdersShopFilter, setAdminOrdersShopFilter] = useState('ALL');
+  const [otherOrdersStartDate, setOtherOrdersStartDate] = useState('');
+  const [otherOrdersEndDate, setOtherOrdersEndDate] = useState('');
+  const [otherOrdersCategoryFilter, setOtherOrdersCategoryFilter] = useState('ALL');
+  const [otherOrdersFlavorFilter, setOtherOrdersFlavorFilter] = useState('ALL');
+  const [otherOrdersSort, setOtherOrdersSort] = useState('date-desc');
   const [printReportCategoryFilter, setPrintReportCategoryFilter] = useState('ALL');
   const [editingOrder, setEditingOrder] = useState(null);
+  const [editingOtherOrder, setEditingOtherOrder] = useState(null);
+  const [ordersToPrint, setOrdersToPrint] = useState([]);
   const [isSavingOrderEdit, setIsSavingOrderEdit] = useState(false);
+  const [isSavingOtherOrderEdit, setIsSavingOtherOrderEdit] = useState(false);
 
   // Sales POS Cart State
   const [cart, setCart] = useState([]);
@@ -444,6 +488,22 @@ export default function App() {
     }
   };
 
+  const handlePrintOrders = (ordersToPrintNow) => {
+    if (!ordersToPrintNow?.length) {
+      showToast('There are no orders to print for this date.', 'error');
+      return;
+    }
+    setOrdersToPrint(ordersToPrintNow);
+    window.setTimeout(() => window.print(), 100);
+  };
+
+  useEffect(() => {
+    if (ordersToPrint.length === 0) return undefined;
+    const clearPrintedOrders = () => setOrdersToPrint([]);
+    window.addEventListener('afterprint', clearPrintedOrders);
+    return () => window.removeEventListener('afterprint', clearPrintedOrders);
+  }, [ordersToPrint]);
+
   // Keep active session valid for 2 hours across reloads and auto-expire when elapsed
   useEffect(() => {
     if (!isAdminAuthenticated) return;
@@ -504,9 +564,12 @@ export default function App() {
         .catch(() => null);
       const ordersPromise = supabase
         .request(
-          'orders?select=id,order_ref,order_type,customer_name,contact_phone,order_date,order_time,cake_flavor,cake_size,theme_specs,design_image_url,wishes_on_cake,total_amount,advance_paid,balance_due,status,shop_id,advance_bill_id,created_at&order=order_date.asc,created_at.desc'
+          'orders?select=id,order_ref,order_type,customer_name,contact_phone,order_date,order_time,cake_flavor,cake_size,theme_specs,design_image_url,wishes_on_cake,total_amount,advance_paid,balance_due,status,shop_id,advance_bill_id,category_id,category_name,quantity,order_items,created_at&order=order_date.asc,created_at.desc'
         )
-        .catch(() => null);
+        .catch((error) => {
+          console.error('Unable to load orders. Check the orders schema migration:', error);
+          return null;
+        });
 
       const [catsData, itemsData, shopsData, shopStocksData] = await Promise.all([
         categoriesPromise,
@@ -602,9 +665,13 @@ export default function App() {
       if (ordersData !== null) {
         setOrders(ordersData || []);
         setIsOrdersTableAvailable(true);
+        setOrdersSyncError('');
       } else {
         setIsOrdersTableAvailable(false);
         setOrders(loadFallbackOrders());
+        setOrdersSyncError(
+          'Online order storage is unavailable. Ensure the orders table exists and run supabase_order_items_migration.sql.'
+        );
       }
 
       if (!catsData || catsData.length === 0) {
@@ -1948,6 +2015,29 @@ export default function App() {
     });
     return list.sort((a, b) => a.localeCompare(b));
   }, [subcategories, orderCategoryId]);
+  const selectedOrderCategory = categories.find(
+    (category) => String(category.id) === String(orderCategoryId)
+  );
+  const isCakeOrderMode =
+    isCakeCategoryName(selectedOrderCategory?.name) || categories.length === 0;
+  const isThemeCakeOrder =
+    ['theme cake', 'theme cakes'].includes(
+      (selectedOrderCategory?.name || '').trim().toLowerCase()
+    );
+  const orderTypeInput = isThemeCakeOrder ? 'Theme' : 'Regular';
+  const orderLineCatalogItems = items.filter(
+    (item) =>
+      (!orderCategoryId || String(item.category_id) === String(orderCategoryId)) &&
+      (!orderLineSubcategoryId ||
+        String(item.subcategory_id) === String(orderLineSubcategoryId))
+  );
+  const orderLineFlavors = subcategories.filter(
+    (subcategory) => String(subcategory.category_id) === String(orderCategoryId)
+  );
+  const selectedOrderLineItem = orderLineCatalogItems.find(
+    (item) => String(item.id) === String(orderLineItemId)
+  );
+  const isCustomOrderItem = orderLineItemId === '__CUSTOM__';
 
   // Item Types (Quantity / Size) filtered by selected Category (and Flavor if chosen from catalog)
   const orderAvailableSizes = useMemo(() => {
@@ -1995,28 +2085,51 @@ export default function App() {
     return merged;
   }, [items]);
 
-  const handleOrderSizeSelect = (selectedSize) => {
-    setOrderCakeSizeInput(selectedSize);
-    if (selectedSize === '__CUSTOM__' || !selectedSize) return;
-    setOrderCustomSizeInput('');
-
-    // Auto-fill unit price from catalog when a matching Category + Flavor + Type exists
-    const matchedItem = items.find((it) => {
-      if (orderCategoryId && String(it.category_id) !== String(orderCategoryId)) return false;
-      if ((it.name || '').trim().toLowerCase() !== selectedSize.trim().toLowerCase()) return false;
+  const getOrderSizeUnitPrice = (size, customWeight = '') => {
+    const targetSize = size === '__CUSTOM__' ? 'Large' : size;
+    const matchingItems = items.filter((item) => {
+      if (orderCategoryId && String(item.category_id) !== String(orderCategoryId)) return false;
+      if ((item.name || '').trim().toLowerCase() !== targetSize.trim().toLowerCase()) return false;
       if (orderCakeFlavorInput && orderCakeFlavorInput !== '__CUSTOM__') {
-        const sub = subcategories.find((sc) => String(sc.id) === String(it.subcategory_id));
-        return (sub?.name || '').trim().toLowerCase() === orderCakeFlavorInput.trim().toLowerCase();
+        const subcategory = subcategories.find(
+          (entry) => String(entry.id) === String(item.subcategory_id)
+        );
+        return (subcategory?.name || '').trim().toLowerCase() ===
+          orderCakeFlavorInput.trim().toLowerCase();
       }
       return true;
-    }) || items.find(
-      (it) =>
-        (!orderCategoryId || String(it.category_id) === String(orderCategoryId)) &&
-        (it.name || '').trim().toLowerCase() === selectedSize.trim().toLowerCase()
-    );
+    });
+    const unitPrice = Number(matchingItems[0]?.price) || 0;
+    if (size === '__CUSTOM__') {
+      return unitPrice * (Number.parseFloat(customWeight) || 0);
+    }
+    return unitPrice;
+  };
 
-    if (matchedItem && Number(matchedItem.price) > 0) {
-      setOrderTotalInput(String(Number(matchedItem.price)));
+  const getOtherCategoryCustomSizePrice = (weight) => {
+    const largeItem = items.find(
+      (item) =>
+        String(item.category_id) === String(orderCategoryId) &&
+        (!orderLineSubcategoryId ||
+          String(item.subcategory_id) === String(orderLineSubcategoryId)) &&
+        (item.name || '').trim().toLowerCase() === 'large'
+    );
+    return (Number(largeItem?.price) || 0) * (Number.parseFloat(weight) || 0);
+  };
+
+  const handleOrderSizeSelect = (selectedSize) => {
+    setOrderCakeSizeInput(selectedSize);
+    setOrderCustomSizeInput('');
+    if (!selectedSize) return;
+    if (selectedSize === '__CUSTOM__') {
+      setOrderTotalInput('');
+      return;
+    }
+    const unitPrice = getOrderSizeUnitPrice(selectedSize);
+    if (unitPrice > 0) {
+      setOrderTotalInput(
+        String(unitPrice * (Number(orderLineQuantity) || 1))
+      );
     }
   };
 
@@ -2071,14 +2184,16 @@ export default function App() {
         : orderCakeFlavorInput.trim();
     const resolvedSize =
       orderCakeSizeInput === '__CUSTOM__'
-        ? orderCustomSizeInput.trim()
+        ? `${orderCustomSizeInput.trim()} Kg (Custom)`
         : orderCakeSizeInput.trim();
     const cleanThemeSpecs = orderThemeSpecsInput.trim();
     const cleanWishes = orderWishesInput.trim();
     const [parsedOrderDate = '', parsedOrderTime = ''] = (orderDateTimeInput || '').split('T');
 
-    const totalAmt = parseFloat(orderTotalInput);
+    let totalAmt = Number.parseFloat(orderTotalInput);
     const advanceAmt = orderAdvanceInput === '' ? 0 : parseFloat(orderAdvanceInput);
+    const quantity = Number(orderLineQuantity);
+    let submittedOrderItems = [];
 
     if (!cleanCustomerName) {
       showToast('Please enter Customer Name.', 'error');
@@ -2096,17 +2211,120 @@ export default function App() {
       showToast('Please choose a Category.', 'error');
       return;
     }
-    if (!resolvedFlavor) {
-      showToast('Please choose or enter a Flavor.', 'error');
-      return;
-    }
-    if (!resolvedSize) {
-      showToast('Please choose or enter a Quantity / Size.', 'error');
-      return;
-    }
-    if (orderTypeInput === 'Theme' && !cleanThemeSpecs) {
-      showToast('Please enter Theme Design Specifications.', 'error');
-      return;
+    if (isCakeOrderMode) {
+      if (!resolvedFlavor) {
+        showToast('Please choose or enter a Flavor.', 'error');
+        return;
+      }
+      if (
+        !resolvedSize ||
+        (orderCakeSizeInput === '__CUSTOM__' &&
+          (!(Number.parseFloat(orderCustomSizeInput) > 0) ||
+            !(getOrderSizeUnitPrice('__CUSTOM__', orderCustomSizeInput) > 0)))
+      ) {
+        showToast(
+          orderCakeSizeInput === '__CUSTOM__'
+            ? 'Enter a custom weight in kg and make sure the Large cake price is set.'
+            : 'Please choose or enter a Quantity / Size.',
+          'error'
+        );
+        return;
+      }
+      if (isThemeCakeOrder && !cleanThemeSpecs) {
+        showToast('Please enter Theme Design Specifications.', 'error');
+        return;
+      }
+      if (isThemeCakeOrder && !orderDesignImageUrl) {
+        showToast('Please attach a design reference image for Theme Cakes.', 'error');
+        return;
+      }
+      if (!Number.isInteger(quantity) || quantity < 1) {
+        showToast('Cake quantity must be at least 1.', 'error');
+        return;
+      }
+      const categoryName = orderTypeInput === 'Theme' ? 'Theme Cakes' : 'Cakes';
+      const mappedCategory = categories.find(
+        (category) => category.name.trim().toLowerCase() === categoryName.toLowerCase()
+      );
+      const unitPrice = totalAmt / quantity;
+      submittedOrderItems = [
+        {
+          categoryId: mappedCategory?.id || null,
+          categoryName,
+          subcategoryId:
+            orderCakeFlavorInput === '__CUSTOM__'
+              ? null
+              : subcategories.find(
+                  (entry) =>
+                    String(entry.category_id) === String(mappedCategory?.id || orderCategoryId) &&
+                    entry.name.trim().toLowerCase() === resolvedFlavor.toLowerCase()
+                )?.id || null,
+          flavor: resolvedFlavor,
+          itemId: null,
+          itemName: resolvedFlavor,
+          size: resolvedSize,
+          quantity,
+          unitPrice: Number(unitPrice.toFixed(2)),
+          subtotal: Number(totalAmt.toFixed(2)),
+          weightKg:
+            orderCakeSizeInput === '__CUSTOM__'
+              ? Number.parseFloat(orderCustomSizeInput)
+              : null,
+          type: orderTypeInput,
+          themeSpecs: cleanThemeSpecs || null,
+          designImageUrl: orderDesignImageUrl || null,
+          wishes: cleanWishes || null
+        }
+      ];
+    } else {
+      if (!selectedOrderCategory || (!isCustomOrderItem && !selectedOrderLineItem)) {
+        showToast('Choose a category and item before submitting the order.', 'error');
+        return;
+      }
+      if (isCustomOrderItem && !(Number.parseFloat(orderCustomItemSize) > 0)) {
+        showToast('Enter a custom size weight greater than 0 kg.', 'error');
+        return;
+      }
+      if (isCustomOrderItem && !(Number(orderCustomItemPrice) > 0)) {
+        showToast(
+          'A Large (1 kg) price must be set for the selected category and flavor to calculate custom sizes.',
+          'error'
+        );
+        return;
+      }
+      if (!Number.isInteger(quantity) || quantity < 1) {
+        showToast('Item quantity must be at least 1.', 'error');
+        return;
+      }
+      const subcategory = subcategories.find(
+        (entry) =>
+          String(entry.id) ===
+          String(selectedOrderLineItem?.subcategory_id || orderLineSubcategoryId)
+      );
+      const unitPrice = isCustomOrderItem
+        ? Number(orderCustomItemPrice)
+        : Number(selectedOrderLineItem.price) || 0;
+      const itemName = isCustomOrderItem
+        ? `${Number.parseFloat(orderCustomItemSize)} Kg (Custom)`
+        : selectedOrderLineItem.name;
+      totalAmt = Number((unitPrice * quantity).toFixed(2));
+      submittedOrderItems = [
+        {
+          categoryId: selectedOrderCategory.id,
+          categoryName: selectedOrderCategory.name,
+          subcategoryId: selectedOrderLineItem?.subcategory_id || orderLineSubcategoryId || null,
+          flavor: subcategory?.name || '',
+          itemId: selectedOrderLineItem?.id || null,
+          itemName,
+          size: itemName,
+          quantity,
+          unitPrice,
+          subtotal: totalAmt,
+          weightKg: isCustomOrderItem ? Number.parseFloat(orderCustomItemSize) : null,
+          description: orderOtherDescriptionInput.trim() || null,
+          type: null
+        }
+      ];
     }
     if (isNaN(totalAmt) || totalAmt <= 0) {
       showToast('Please enter a valid total order amount greater than ₹0.', 'error');
@@ -2151,9 +2369,14 @@ export default function App() {
     const status = balanceDue <= 0 ? 'Settled' : 'Pending';
     const timestamp = new Date().toISOString();
     const targetShopId = activeShopId || null;
-    const selectedCategoryName =
-      categories.find((c) => String(c.id) === String(orderCategoryId))?.name || '';
-    const cleanRef = `${cleanCustomerName} - ${selectedCategoryName ? `[${selectedCategoryName}] ` : ''}${resolvedFlavor} (${resolvedSize})`;
+    const firstItem = submittedOrderItems[0];
+    const selectedCategoryName = firstItem.categoryName;
+    const cakeItems = submittedOrderItems.filter((line) =>
+      isCakeCategoryName(line.categoryName)
+    );
+    const cleanRef = `${cleanCustomerName} - ${firstItem.itemName}${
+      firstItem.size ? ` (${firstItem.size})` : ''
+    } × ${firstItem.quantity}`;
 
     setIsSubmittingOrder(true);
     try {
@@ -2225,22 +2448,29 @@ export default function App() {
 
       const orderPayload = {
         order_ref: cleanRef,
-        order_type: orderTypeInput,
+        order_type: cakeItems[0]?.type || 'Regular',
         customer_name: cleanCustomerName,
         contact_phone: cleanPhone,
         order_date: parsedOrderDate,
         order_time: parsedOrderTime || null,
-        cake_flavor: resolvedFlavor,
-        cake_size: resolvedSize,
-        theme_specs: orderTypeInput === 'Theme' ? cleanThemeSpecs : null,
-        design_image_url: orderTypeInput === 'Theme' ? orderDesignImageUrl || null : null,
-        wishes_on_cake: cleanWishes || null,
+        cake_flavor: cakeItems[0]?.flavor || null,
+        cake_size: cakeItems[0]?.size || null,
+        theme_specs: cakeItems[0]?.themeSpecs || null,
+        design_image_url: cakeItems[0]?.designImageUrl || null,
+        wishes_on_cake: cakeItems[0]?.wishes || null,
         total_amount: Number(totalAmt.toFixed(2)),
         advance_paid: Number(advanceAmt.toFixed(2)),
         balance_due: balanceDue,
         status,
         shop_id: targetShopId,
         advance_bill_id: advanceBillId,
+        category_id: firstItem.categoryId || null,
+        category_name: selectedCategoryName,
+        quantity: submittedOrderItems.reduce(
+          (sum, line) => sum + (Number(line.quantity) || 1),
+          0
+        ),
+        order_items: submittedOrderItems,
         created_at: timestamp
       };
 
@@ -2269,7 +2499,6 @@ export default function App() {
         setLatestGeneratedBill(createdAdvanceBill);
       }
 
-      setOrderTypeInput('Regular');
       setOrderCustomerNameInput('');
       setOrderContactPhoneInput('');
       setOrderCategoryId('');
@@ -2285,11 +2514,17 @@ export default function App() {
       setOrderAdvancePaymentMethod('Cash');
       setOrderSplitCashAmount('');
       setOrderSplitUpiAmount('');
+      setOrderLineSubcategoryId('');
+      setOrderLineItemId('');
+      setOrderLineQuantity('1');
+      setOrderCustomItemSize('');
+      setOrderCustomItemPrice('');
+      setOrderOtherDescriptionInput('');
 
       showToast(
         createdAdvanceBill
-          ? `Cake Order for "${cleanCustomerName}" submitted & Advance Bill ${createdAdvanceBill.bill_number} created!`
-          : `Cake Order for "${cleanCustomerName}" submitted! Balance ₹${balanceDue.toFixed(2)} due on ${parsedOrderDate}.`
+          ? `Order for "${cleanCustomerName}" submitted & Advance Bill ${createdAdvanceBill.bill_number} created!`
+          : `Order for "${cleanCustomerName}" submitted! Balance ₹${balanceDue.toFixed(2)} due on ${parsedOrderDate}.`
       );
     } catch (err) {
       console.error(err);
@@ -2325,18 +2560,54 @@ export default function App() {
         : Number(Math.max(0, totalAmt - advAmt).toFixed(2));
     const nextStatus = nextBalanceDue <= 0 ? 'Settled' : 'Pending';
     const nextRef = `${cleanCustomerName} - ${cleanFlavor} (${cleanSize})`;
+    const nextOrderType = editingOrder.order_type || 'Regular';
+    const nextCategoryName = nextOrderType === 'Theme' ? 'Theme Cakes' : 'Cakes';
+    const nextCategoryId =
+      categories.find(
+        (category) => category.name.trim().toLowerCase() === nextCategoryName.toLowerCase()
+      )?.id || null;
+    let updatedOrderItems = getOrderItems(editingOrder);
+    const firstCakeLineIndex = updatedOrderItems.findIndex((line) =>
+      isCakeCategoryName(line.categoryName)
+    );
+    if (firstCakeLineIndex >= 0) {
+      updatedOrderItems = updatedOrderItems.map((line, index) =>
+        index === firstCakeLineIndex
+          ? {
+              ...line,
+              categoryId: nextCategoryId,
+              categoryName: nextCategoryName,
+              flavor: cleanFlavor,
+              itemName: cleanFlavor,
+              size: cleanSize,
+              type: nextOrderType,
+              themeSpecs: (editingOrder.theme_specs || '').trim() || null,
+              designImageUrl: editingOrder.design_image_url || null,
+              wishes: (editingOrder.wishes_on_cake || '').trim() || null
+            }
+          : line
+      );
+    }
+    const nextCategoryNames = [
+      ...new Set(updatedOrderItems.map((line) => line.categoryName).filter(Boolean))
+    ];
 
     const updateBody = {
       order_ref: nextRef,
-      order_type: editingOrder.order_type || 'Regular',
+      order_type: nextOrderType,
       customer_name: cleanCustomerName,
       contact_phone: cleanPhone,
       order_date: editingOrder.order_date,
       order_time: editingOrder.order_time || null,
       cake_flavor: cleanFlavor,
       cake_size: cleanSize,
-      theme_specs: editingOrder.order_type === 'Theme' ? (editingOrder.theme_specs || '').trim() : null,
+      theme_specs: (editingOrder.theme_specs || '').trim() || null,
+      design_image_url: editingOrder.design_image_url || null,
       wishes_on_cake: (editingOrder.wishes_on_cake || '').trim() || null,
+      category_id: nextCategoryNames.length === 1 ? nextCategoryId : null,
+      category_name:
+        nextCategoryNames.length === 1 ? nextCategoryNames[0] : 'Multiple categories',
+      order_items: updatedOrderItems,
       total_amount: Number(totalAmt.toFixed(2)),
       advance_paid: Number(advAmt.toFixed(2)),
       balance_due: nextBalanceDue,
@@ -2389,6 +2660,149 @@ export default function App() {
     } catch (err) {
       console.error(err);
       showToast(COMMON_ERROR_MESSAGE, 'error');
+    }
+  };
+
+  const openOtherOrderEditor = (order) => {
+    const orderItems = getOrderItems(order);
+    const visibleItem = order.visibleOrderItems?.[0];
+    const editLineIndex = Math.max(
+      0,
+      orderItems.findIndex(
+        (line) =>
+          line.categoryName === visibleItem?.categoryName &&
+          line.itemName === visibleItem?.itemName &&
+          line.itemId === visibleItem?.itemId
+      )
+    );
+    const line = orderItems[editLineIndex] || {};
+    setEditingOtherOrder({
+      ...order,
+      editLineIndex,
+      editCategoryName: line.categoryName || '',
+      editItemName: line.itemName || line.flavor || '',
+      editFlavor: line.flavor || '',
+      editSize: line.size || '',
+      editQuantity: String(line.quantity || 1),
+      editDescription: line.description || '',
+      total_amount: String(order.total_amount ?? line.subtotal ?? ''),
+      advance_paid: String(order.advance_paid ?? 0)
+    });
+  };
+
+  const handleUpdateOtherOrder = async (event) => {
+    event.preventDefault();
+    if (!editingOtherOrder || isSavingOtherOrderEdit) return;
+
+    const cleanCustomerName = (editingOtherOrder.customer_name || '').trim();
+    const cleanPhone = (editingOtherOrder.contact_phone || '').trim();
+    const cleanCategoryName = (editingOtherOrder.editCategoryName || '').trim();
+    const cleanItemName = (editingOtherOrder.editItemName || '').trim();
+    const cleanFlavor = (editingOtherOrder.editFlavor || '').trim();
+    const cleanSize = (editingOtherOrder.editSize || '').trim();
+    const quantity = Number(editingOtherOrder.editQuantity);
+    const totalAmount = Number(editingOtherOrder.total_amount);
+    const advancePaid =
+      editingOtherOrder.advance_paid === '' ? 0 : Number(editingOtherOrder.advance_paid);
+
+    if (
+      !cleanCustomerName ||
+      !cleanPhone ||
+      !editingOtherOrder.order_date ||
+      !cleanCategoryName ||
+      !cleanItemName ||
+      !Number.isInteger(quantity) ||
+      quantity < 1 ||
+      !Number.isFinite(totalAmount) ||
+      totalAmount <= 0 ||
+      !Number.isFinite(advancePaid) ||
+      advancePaid < 0 ||
+      advancePaid > totalAmount
+    ) {
+      showToast('Check the customer, item, quantity, and payment details.', 'error');
+      return;
+    }
+
+    const currentItems = getOrderItems(editingOtherOrder);
+    const editLineIndex = Number(editingOtherOrder.editLineIndex) || 0;
+    const otherItemsTotal = currentItems.reduce(
+      (sum, line, index) =>
+        index === editLineIndex ? sum : sum + (Number(line.subtotal) || 0),
+      0
+    );
+    const lineSubtotal = Number((totalAmount - otherItemsTotal).toFixed(2));
+    if (lineSubtotal <= 0) {
+      showToast('The order total must be greater than the other item totals.', 'error');
+      return;
+    }
+
+    const selectedCategory = categories.find(
+      (category) => category.name.trim().toLowerCase() === cleanCategoryName.toLowerCase()
+    );
+    const updatedOrderItems = currentItems.map((line, index) =>
+      index === editLineIndex
+        ? {
+            ...line,
+            categoryId: selectedCategory?.id || null,
+            categoryName: cleanCategoryName,
+            flavor: cleanFlavor,
+            itemName: cleanItemName,
+            size: cleanSize,
+            quantity,
+            unitPrice: Number((lineSubtotal / quantity).toFixed(2)),
+            subtotal: lineSubtotal,
+            description: (editingOtherOrder.editDescription || '').trim() || null
+          }
+        : line
+    );
+    const categoryNames = [
+      ...new Set(updatedOrderItems.map((line) => line.categoryName).filter(Boolean))
+    ];
+    const nextBalanceDue = Number(Math.max(0, totalAmount - advancePaid).toFixed(2));
+    const updateBody = {
+      customer_name: cleanCustomerName,
+      contact_phone: cleanPhone,
+      order_date: editingOtherOrder.order_date,
+      order_time: editingOtherOrder.order_time || null,
+      category_id:
+        categoryNames.length === 1
+          ? categories.find(
+              (category) => category.name.trim().toLowerCase() === categoryNames[0].toLowerCase()
+            )?.id || null
+          : null,
+      category_name: categoryNames.length === 1 ? categoryNames[0] : 'Multiple categories',
+      quantity: updatedOrderItems.reduce((sum, line) => sum + (Number(line.quantity) || 1), 0),
+      order_items: updatedOrderItems,
+      total_amount: Number(totalAmount.toFixed(2)),
+      advance_paid: Number(advancePaid.toFixed(2)),
+      balance_due: nextBalanceDue,
+      status: nextBalanceDue <= 0 ? 'Settled' : 'Pending'
+    };
+
+    setIsSavingOtherOrderEdit(true);
+    try {
+      if (isLiveSupabase && isOrdersTableAvailable) {
+        await supabase.request(`orders?id=eq.${editingOtherOrder.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify(updateBody)
+        });
+        await syncFromSupabase(true);
+      } else {
+        setOrders((prev) => {
+          const updated = prev.map((order) =>
+            order.id === editingOtherOrder.id ? { ...order, ...updateBody } : order
+          );
+          saveFallbackOrders(updated);
+          return updated;
+        });
+      }
+      setEditingOtherOrder(null);
+      showToast('Other item order updated successfully!');
+    } catch (error) {
+      console.error(error);
+      showToast(COMMON_ERROR_MESSAGE, 'error');
+    } finally {
+      setIsSavingOtherOrderEdit(false);
     }
   };
 
@@ -2671,25 +3085,33 @@ export default function App() {
       return true;
     });
 
-    const targetDateOrders = roleScopedOrders
+    const cakeOrders = roleScopedOrders.filter((order) =>
+      getOrderItems(order).some((line) => isCakeCategoryName(line.categoryName))
+    );
+    const targetDateOrders = cakeOrders
       .filter((o) => (o.order_date || '') === adminOrdersDate)
       .sort((a, b) => (a.order_time || '99:99').localeCompare(b.order_time || '99:99'));
 
     const breakdownMap = new Map();
     targetDateOrders.forEach((o) => {
-      const flavor = (o.cake_flavor || o.order_ref || 'Unspecified Flavor').trim();
-      const size = (o.cake_size || 'Standard').trim();
-      const key = flavor.toLowerCase();
-      if (!breakdownMap.has(key)) {
-        breakdownMap.set(key, {
-          flavor,
-          totalCount: 0,
-          sizes: {}
+      getOrderItems(o)
+        .filter((line) => isCakeCategoryName(line.categoryName))
+        .forEach((line) => {
+          const flavor = (line.flavor || line.itemName || o.order_ref || 'Unspecified Flavor').trim();
+          const size = (line.size || 'Standard').trim();
+          const key = flavor.toLowerCase();
+          if (!breakdownMap.has(key)) {
+            breakdownMap.set(key, {
+              flavor,
+              totalCount: 0,
+              sizes: {}
+            });
+          }
+          const entry = breakdownMap.get(key);
+          const quantity = Math.max(1, Number(line.quantity) || 1);
+          entry.totalCount += quantity;
+          entry.sizes[size] = (entry.sizes[size] || 0) + quantity;
         });
-      }
-      const entry = breakdownMap.get(key);
-      entry.totalCount += 1;
-      entry.sizes[size] = (entry.sizes[size] || 0) + 1;
     });
 
     const flavorBreakdown = Array.from(breakdownMap.values()).sort((a, b) =>
@@ -2697,11 +3119,146 @@ export default function App() {
     );
 
     return {
-      allTimeCount: roleScopedOrders.length,
+      allTimeCount: cakeOrders.length,
       targetDateOrders,
-      flavorBreakdown
+      flavorBreakdown,
+      roleScopedOrders
     };
   }, [orders, adminOrdersDate, adminOrdersShopFilter, isAdmin, isShopAdmin, currentLoggedInUser]);
+
+  const otherOrdersDashboardData = useMemo(() => {
+    let matchingOrders = adminOrdersDashboardData.roleScopedOrders
+      .map((order) => ({
+        ...order,
+        visibleOrderItems: getOrderItems(order).filter(
+          (line) => !isCakeCategoryName(line.categoryName)
+        )
+      }))
+      .filter((order) => order.visibleOrderItems.length > 0);
+
+    if (otherOrdersStartDate) {
+      matchingOrders = matchingOrders.filter(
+        (order) => (order.order_date || '') >= otherOrdersStartDate
+      );
+    }
+    if (otherOrdersEndDate) {
+      matchingOrders = matchingOrders.filter(
+        (order) => (order.order_date || '') <= otherOrdersEndDate
+      );
+    }
+    if (otherOrdersCategoryFilter !== 'ALL') {
+      matchingOrders = matchingOrders
+        .map((order) => ({
+          ...order,
+          visibleOrderItems: order.visibleOrderItems.filter(
+            (line) => line.categoryName === otherOrdersCategoryFilter
+          )
+        }))
+        .filter((order) => order.visibleOrderItems.length > 0);
+    }
+    if (otherOrdersFlavorFilter !== 'ALL') {
+      matchingOrders = matchingOrders
+        .map((order) => ({
+          ...order,
+          visibleOrderItems: order.visibleOrderItems.filter(
+            (line) => (line.flavor || line.itemName) === otherOrdersFlavorFilter
+          )
+        }))
+        .filter((order) => order.visibleOrderItems.length > 0);
+    }
+
+    const sorters = {
+      'date-asc': (a, b) =>
+        `${a.order_date || ''} ${a.order_time || ''}`.localeCompare(
+          `${b.order_date || ''} ${b.order_time || ''}`
+        ),
+      'date-desc': (a, b) =>
+        `${b.order_date || ''} ${b.order_time || ''}`.localeCompare(
+          `${a.order_date || ''} ${a.order_time || ''}`
+        ),
+      category: (a, b) =>
+        (a.visibleOrderItems[0]?.categoryName || '').localeCompare(
+          b.visibleOrderItems[0]?.categoryName || ''
+        ),
+      flavor: (a, b) =>
+        (a.visibleOrderItems[0]?.flavor || a.visibleOrderItems[0]?.itemName || '').localeCompare(
+          b.visibleOrderItems[0]?.flavor || b.visibleOrderItems[0]?.itemName || ''
+        )
+    };
+    matchingOrders.sort(sorters[otherOrdersSort]);
+    return matchingOrders;
+  }, [
+    adminOrdersDashboardData.roleScopedOrders,
+    otherOrdersStartDate,
+    otherOrdersEndDate,
+    otherOrdersCategoryFilter,
+    otherOrdersFlavorFilter,
+    otherOrdersSort
+  ]);
+  const otherOrderSizeBreakdown = useMemo(() => {
+    const breakdown = new Map();
+    otherOrdersDashboardData.forEach((order) => {
+      order.visibleOrderItems.forEach((line) => {
+        const category = (line.categoryName || 'Uncategorized').trim();
+        const itemGroup = (line.flavor || line.itemName || 'Unspecified Item').trim();
+        const size = (line.size || line.itemName || 'Standard').trim();
+        const key = JSON.stringify([category.toLowerCase(), itemGroup.toLowerCase()]);
+        if (!breakdown.has(key)) {
+          breakdown.set(key, {
+            category,
+            itemGroup,
+            totalCount: 0,
+            sizes: new Map()
+          });
+        }
+        const entry = breakdown.get(key);
+        const quantity = Math.max(1, Number(line.quantity) || 1);
+        entry.totalCount += quantity;
+        entry.sizes.set(size, (entry.sizes.get(size) || 0) + quantity);
+      });
+    });
+
+    return Array.from(breakdown.values())
+      .map((entry) => ({
+        ...entry,
+        sizes: Array.from(entry.sizes, ([size, count]) => ({ size, count }))
+      }))
+      .sort(
+        (a, b) =>
+          a.category.localeCompare(b.category) || a.itemGroup.localeCompare(b.itemGroup)
+      );
+  }, [otherOrdersDashboardData]);
+  const otherOrderCategoryOptions = useMemo(
+    () =>
+      [
+        ...new Set(
+          adminOrdersDashboardData.roleScopedOrders
+            .flatMap((order) => getOrderItems(order))
+            .filter((line) => !isCakeCategoryName(line.categoryName))
+            .map((line) => line.categoryName)
+            .filter(Boolean)
+        )
+      ].sort((a, b) => a.localeCompare(b)),
+    [adminOrdersDashboardData.roleScopedOrders]
+  );
+  const otherOrderFlavorOptions = useMemo(
+    () =>
+      [
+        ...new Set(
+          adminOrdersDashboardData.roleScopedOrders
+            .flatMap((order) => getOrderItems(order))
+            .filter(
+              (line) =>
+                !isCakeCategoryName(line.categoryName) &&
+                (otherOrdersCategoryFilter === 'ALL' ||
+                  line.categoryName === otherOrdersCategoryFilter)
+            )
+            .map((line) => line.flavor || line.itemName)
+            .filter(Boolean)
+        )
+      ].sort((a, b) => a.localeCompare(b)),
+    [adminOrdersDashboardData.roleScopedOrders, otherOrdersCategoryFilter]
+  );
 
   // ============================================================================
   // SHARED CATALOG OPERATIONS (CATEGORY -> FLAVOUR -> TYPE / PRODUCT)
@@ -3412,7 +3969,8 @@ export default function App() {
           !result ||
           !Array.isArray(result.channelRows) ||
           !Array.isArray(result.categoryRows) ||
-          !Array.isArray(result.shopRows)
+          !Array.isArray(result.shopRows) ||
+          !Number.isFinite(result.totalOnlineSales)
         ) {
           throw new Error('The analytics function returned an invalid response.');
         }
@@ -5404,7 +5962,7 @@ export default function App() {
                     </div>
                     <div>
                       <h2 className="font-bold text-purple-950 text-base">
-                        Place Your Cake Order
+                        {isCakeOrderMode ? 'Place Your Cake Order' : 'Place an Item Order'}
                       </h2>
                       <p className="text-xs text-slate-500">
                         Fields marked * are required. Advance payments generate a live bill automatically.
@@ -5412,6 +5970,14 @@ export default function App() {
                     </div>
                   </div>
                 </div>
+                {ordersSyncError && (
+                  <p
+                    role="alert"
+                    className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                  >
+                    {ordersSyncError}
+                  </p>
+                )}
 
                 {/* Order Snapshot Strip */}
                 {(() => {
@@ -5424,7 +5990,9 @@ export default function App() {
                       : orderCakeFlavorInput || 'Not selected';
                   const snapSize =
                     orderCakeSizeInput === '__CUSTOM__'
-                      ? orderCustomSizeInput.trim() || 'Not selected'
+                      ? orderCustomSizeInput.trim()
+                        ? `${orderCustomSizeInput.trim()} Kg (Custom)`
+                        : 'Not selected'
                       : orderCakeSizeInput || 'Not selected';
                   const snapTotal = parseFloat(orderTotalInput) || 0;
                   const snapAdv = parseFloat(orderAdvanceInput) || 0;
@@ -5435,24 +6003,41 @@ export default function App() {
                         Order Snapshot
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full border ${
-                            orderTypeInput === 'Theme'
-                              ? 'bg-amber-50 text-amber-800 border-amber-200'
-                              : 'bg-purple-50 text-purple-800 border-purple-200'
-                          }`}
-                        >
-                          Type: <strong>{orderTypeInput}</strong>
-                        </span>
+                        {isCakeOrderMode ? (
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full border ${
+                              orderTypeInput === 'Theme'
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : 'bg-purple-50 text-purple-800 border-purple-200'
+                            }`}
+                          >
+                            Type: <strong>{orderTypeInput}</strong>
+                          </span>
+                        ) : (
+                          <span className="px-2.5 py-0.5 rounded-full border border-purple-200 bg-purple-50 text-purple-800">
+                            Item:{' '}
+                            <strong>
+                              {isCustomOrderItem
+                                ? Number.parseFloat(orderCustomItemSize) > 0
+                                  ? `${Number.parseFloat(orderCustomItemSize)} Kg (Custom)`
+                                  : 'Custom size'
+                                : selectedOrderLineItem?.name || 'Not selected'}
+                            </strong>
+                          </span>
+                        )}
                         <span className="px-2.5 py-0.5 rounded-full bg-white text-purple-900 border border-purple-200">
                           Category: <strong>{snapCategory}</strong>
                         </span>
-                        <span className="px-2.5 py-0.5 rounded-full bg-white text-slate-700 border border-slate-200">
-                          Flavor: <strong>{snapFlavor}</strong>
-                        </span>
-                        <span className="px-2.5 py-0.5 rounded-full bg-purple-50 text-purple-900 border border-purple-200">
-                          Size: <strong>{snapSize}</strong>
-                        </span>
+                        {isCakeOrderMode && (
+                          <>
+                            <span className="px-2.5 py-0.5 rounded-full bg-white text-slate-700 border border-slate-200">
+                              Flavor: <strong>{snapFlavor}</strong>
+                            </span>
+                            <span className="px-2.5 py-0.5 rounded-full bg-purple-50 text-purple-900 border border-purple-200">
+                              Size: <strong>{snapSize}</strong>
+                            </span>
+                          </>
+                        )}
                         <span
                           className={`px-2.5 py-0.5 rounded-full border ${
                             snapTotal > 0 && snapBal <= 0
@@ -5472,39 +6057,39 @@ export default function App() {
                   );
                 })()}
 
-                {/* ORDER TYPE * */}
+                {/* ORDER CATEGORY */}
                 <div>
-                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                    Order Type *
+                  <label className="block text-xs font-semibold text-slate-600 mb-1 flex items-center gap-1">
+                    <Layers className="w-3.5 h-3.5 text-purple-500" />
+                    Choose Category *
                   </label>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setOrderTypeInput('Regular')}
-                      className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                        orderTypeInput === 'Regular'
-                          ? 'bg-purple-50 border-purple-600 text-purple-900 shadow-2xs ring-1 ring-purple-500/30'
-                          : 'bg-white border-purple-100 text-slate-600 hover:border-purple-300'
-                      }`}
-                    >
-                      <span>🍰</span>
-                      <span>Regular Cake</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setOrderTypeInput('Theme')}
-                      className={`py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                        orderTypeInput === 'Theme'
-                          ? 'bg-purple-50 border-purple-600 text-purple-900 shadow-2xs ring-1 ring-purple-500/30'
-                          : 'bg-white border-purple-100 text-slate-600 hover:border-purple-300'
-                      }`}
-                    >
-                      <Sparkles className="w-4 h-4 text-amber-500" />
-                      <span>Theme/Designer Cake</span>
-                    </button>
-                  </div>
+                  <select
+                    required={distinctCategories.length > 0}
+                    value={orderCategoryId}
+                    onChange={(e) => {
+                      setOrderCategoryId(e.target.value);
+                      setOrderTotalInput('');
+                      setOrderLineSubcategoryId('');
+                      setOrderLineItemId('');
+                      setOrderCustomItemSize('');
+                      setOrderCustomItemPrice('');
+                      setOrderOtherDescriptionInput('');
+                      setOrderLineQuantity('1');
+                      setOrderCakeFlavorInput('');
+                      setOrderCustomFlavorInput('');
+                      setOrderCakeSizeInput('');
+                      setOrderCustomSizeInput('');
+                    }}
+                    className="w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
+                  >
+                    <option value="">-- Choose category --</option>
+                    {distinctCategories.map((cat) => (
+                      <option key={cat.id} value={cat.id}>
+                        {cat.name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-
                 {/* CUSTOMER NAME * & ORDER DATE & TIME * */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
@@ -5551,34 +6136,9 @@ export default function App() {
                   />
                 </div>
 
-                {/* STEP 1: CHOOSE CATEGORY * */}
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1 flex items-center gap-1">
-                    <Layers className="w-3.5 h-3.5 text-purple-500" />
-                    Choose Category *
-                  </label>
-                  <select
-                    required={distinctCategories.length > 0}
-                    value={orderCategoryId}
-                    onChange={(e) => {
-                      setOrderCategoryId(e.target.value);
-                      setOrderCakeFlavorInput('');
-                      setOrderCustomFlavorInput('');
-                      setOrderCakeSizeInput('');
-                      setOrderCustomSizeInput('');
-                    }}
-                    className="w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
-                  >
-                    <option value="">-- Choose category --</option>
-                    {distinctCategories.map((cat) => (
-                      <option key={cat.id} value={cat.id}>
-                        {cat.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {/* STEP 2: CHOOSE FLAVOR * & SELECT TYPE (QUANTITY / SIZE) * WITH CUSTOM OPTIONS */}
+                {isCakeOrderMode ? (
+                <>
+                {/* CHOOSE CAKE FLAVOR AND SIZE */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 mb-1">
@@ -5619,7 +6179,7 @@ export default function App() {
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-600 mb-1">
-                      Type (Quantity / Size) *
+                      Cake Size *
                     </label>
                     <select
                       required
@@ -5633,39 +6193,62 @@ export default function App() {
                           {sz}
                         </option>
                       ))}
-                      <option value="__CUSTOM__">+ Enter Custom Size / Type...</option>
+                      <option value="__CUSTOM__">+ Add custom size (kg)</option>
                     </select>
                     {orderCakeSizeInput === '__CUSTOM__' && (
-                      <input
-                        type="text"
-                        required
-                        placeholder="Enter custom size / quantity"
-                        value={orderCustomSizeInput}
-                        onChange={(e) => setOrderCustomSizeInput(e.target.value)}
-                        className="mt-2 w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-purple-600"
-                      />
+                      <div className="mt-2">
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                          Custom weight in kg (Large = 1 kg)
+                        </label>
+                        <input
+                          type="number"
+                          required
+                          min="0.1"
+                          step="0.1"
+                          placeholder="e.g. 1.5"
+                          value={orderCustomSizeInput}
+                          onChange={(e) => {
+                            const weight = e.target.value;
+                            setOrderCustomSizeInput(weight);
+                            const unitPrice = getOrderSizeUnitPrice('__CUSTOM__', weight);
+                            setOrderTotalInput(
+                              unitPrice > 0
+                                ? String(unitPrice * (Number(orderLineQuantity) || 1))
+                                : ''
+                            );
+                          }}
+                          className="w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-purple-600"
+                        />
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          Price is calculated from this flavor's Large (1 kg) catalog price.
+                        </p>
+                      </div>
                     )}
                   </div>
                 </div>
 
-                {/* CONDITIONAL: THEME DESIGN SPECIFICATIONS */}
-                {orderTypeInput === 'Theme' && (
+                {/* CAKE DESIGN SPECIFICATIONS */}
+                {isCakeOrderMode && (
                   <div className="bg-purple-50/50 border border-purple-200 rounded-2xl p-3.5 space-y-3">
                     <label className="block text-xs font-bold uppercase tracking-wider text-purple-900 mb-1 flex items-center gap-1">
                       <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                      Theme Design Specifications *
+                      Design Specifications {isThemeCakeOrder ? '*' : '(Optional)'}
                     </label>
                     <textarea
                       rows={3}
-                      required
-                      placeholder="Specify design, topper specifications, or theme guidelines..."
+                      required={isThemeCakeOrder}
+                      placeholder={
+                        isThemeCakeOrder
+                          ? 'Specify design, topper specifications, or theme guidelines...'
+                          : 'Optional design or preparation details...'
+                      }
                       value={orderThemeSpecsInput}
                       onChange={(e) => setOrderThemeSpecsInput(e.target.value)}
                       className="w-full bg-white border border-purple-200 rounded-xl px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:border-purple-600"
                     />
                     <div className="space-y-2">
                       <label className="block text-xs font-semibold text-purple-900">
-                        Design Reference Image (Optional)
+                        Design Reference Image {isThemeCakeOrder ? '*' : '(Optional)'}
                       </label>
                       <div className="flex items-center gap-3">
                         <label className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-dashed border-purple-300 bg-white px-3 py-2 text-xs font-semibold text-purple-800 hover:border-purple-500 cursor-pointer">
@@ -5695,9 +6278,36 @@ export default function App() {
                           </div>
                         )}
                       </div>
+                      {isThemeCakeOrder && (
+                        <p className="text-[11px] text-slate-500">
+                          A design reference image is required for Theme Cakes.
+                        </p>
+                      )}
                     </div>
                   </div>
                 )}
+
+                <label className="block w-32 text-xs font-semibold text-slate-600">
+                  Quantity
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={orderLineQuantity}
+                    onChange={(e) => {
+                      const quantity = e.target.value;
+                      setOrderLineQuantity(quantity);
+                      const unitPrice =
+                        orderCakeSizeInput === '__CUSTOM__'
+                          ? getOrderSizeUnitPrice('__CUSTOM__', orderCustomSizeInput)
+                          : getOrderSizeUnitPrice(orderCakeSizeInput);
+                      if (unitPrice > 0) {
+                        setOrderTotalInput(String(unitPrice * (Number(quantity) || 1)));
+                      }
+                    }}
+                    className="mt-1 w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2.5 text-sm font-bold"
+                  />
+                </label>
 
                 {/* WISHES WRITTEN ON CAKE (OPTIONAL) */}
                 <div>
@@ -5712,6 +6322,160 @@ export default function App() {
                     className="w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
                   />
                 </div>
+                </>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        Choose Flavor *
+                        <select
+                          required={orderLineFlavors.length > 0}
+                          value={orderLineSubcategoryId}
+                          onChange={(e) => {
+                            setOrderLineSubcategoryId(e.target.value);
+                            setOrderLineItemId('');
+                            setOrderCustomItemSize('');
+                            setOrderCustomItemPrice('');
+                            setOrderLineQuantity('1');
+                            setOrderTotalInput('');
+                          }}
+                          className="w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
+                        >
+                          <option value="">
+                            {orderLineFlavors.length > 0
+                              ? '-- Choose flavor --'
+                              : 'No flavors; choose a size below'}
+                          </option>
+                          {orderLineFlavors.map((subcategory) => (
+                            <option key={subcategory.id} value={subcategory.id}>
+                              {subcategory.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        Type (Quantity / Size) *
+                        <select
+                          required
+                          value={orderLineItemId}
+                          onChange={(e) => {
+                            const nextItemId = e.target.value;
+                            setOrderLineItemId(nextItemId);
+                            setOrderCustomItemSize('');
+                            setOrderCustomItemPrice('');
+                            const nextItem = orderLineCatalogItems.find(
+                              (item) => String(item.id) === String(nextItemId)
+                            );
+                            setOrderTotalInput(
+                              nextItem
+                                ? String(
+                                    (Number(nextItem.price) || 0) *
+                                      (Number(orderLineQuantity) || 1)
+                                  )
+                                : ''
+                            );
+                          }}
+                          className="w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
+                        >
+                          <option value="">-- Choose type / size --</option>
+                          {orderLineCatalogItems.map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {item.name} · ₹{Number(item.price).toFixed(2)}
+                            </option>
+                          ))}
+                          <option value="__CUSTOM__">+ Add custom size</option>
+                        </select>
+                      </label>
+                    </div>
+                    {isCustomOrderItem && (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">
+                          Custom size weight in kg *
+                          <input
+                            type="number"
+                            min="0.1"
+                            step="0.1"
+                            required
+                            value={orderCustomItemSize}
+                            onChange={(e) => {
+                              const weight = e.target.value;
+                              const calculatedPrice = getOtherCategoryCustomSizePrice(weight);
+                              setOrderCustomItemSize(weight);
+                              setOrderCustomItemPrice(String(calculatedPrice || ''));
+                              setOrderTotalInput(
+                                calculatedPrice > 0
+                                  ? String(
+                                      calculatedPrice * (Number(orderLineQuantity) || 1)
+                                    )
+                                  : ''
+                              );
+                            }}
+                            className="w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
+                            placeholder="e.g. 1.5"
+                          />
+                        </label>
+                        <div className="self-end pb-2 text-sm font-semibold text-slate-700">
+                          Calculated price: ₹{Number(orderCustomItemPrice || 0).toFixed(2)}
+                          <p className="mt-1 text-[11px] font-normal text-slate-500">
+                            Based on this flavor's Large (1 kg) catalog price.
+                          </p>
+                        </div>
+                      </div>
+                    )}
+                    <label className="block text-xs font-semibold text-slate-600">
+                      Description (Optional)
+                      <textarea
+                        rows={3}
+                        value={orderOtherDescriptionInput}
+                        onChange={(e) => setOrderOtherDescriptionInput(e.target.value)}
+                        placeholder="Add item details or preparation instructions..."
+                        className="mt-1 w-full resize-y bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
+                      />
+                    </label>
+                    <div className="flex flex-wrap items-end gap-3">
+                      <label className="block w-32 text-xs font-semibold text-slate-600">
+                        Quantity
+                        <input
+                          type="number"
+                          min="1"
+                          step="1"
+                          value={orderLineQuantity}
+                          onChange={(e) => {
+                            const quantity = e.target.value;
+                            setOrderLineQuantity(quantity);
+                            setOrderTotalInput(
+                              isCustomOrderItem
+                                ? String(
+                                    (Number(orderCustomItemPrice) || 0) *
+                                      (Number(quantity) || 1)
+                                  )
+                                : selectedOrderLineItem
+                                ? String(
+                                    (Number(selectedOrderLineItem.price) || 0) *
+                                      (Number(quantity) || 1)
+                                  )
+                                : ''
+                            );
+                          }}
+                          className="mt-1 w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2.5 text-sm font-bold text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
+                        />
+                      </label>
+                      <div className="pb-2 text-sm font-semibold text-slate-700">
+                        Unit price: ₹
+                        {Number(
+                          isCustomOrderItem
+                            ? orderCustomItemPrice
+                            : selectedOrderLineItem?.price || 0
+                        ).toFixed(2)}
+                      </div>
+                    </div>
+                    {orderLineCatalogItems.length === 0 && (
+                      <p className="text-xs text-amber-700">
+                        No catalog items are set up for this category yet.
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {/* TOTAL AMOUNT & ADVANCE PAID */}
                 <div className="bg-[#FAF8F5] border border-purple-100 rounded-2xl p-3.5 space-y-3">
@@ -5728,6 +6492,7 @@ export default function App() {
                         placeholder="0.00"
                         value={orderTotalInput}
                         onChange={(e) => setOrderTotalInput(e.target.value)}
+                        readOnly={!isCakeOrderMode}
                         className="w-full bg-white border border-purple-200 rounded-xl px-3 py-2.5 text-sm font-bold text-purple-950 focus:outline-none focus:border-purple-600"
                       />
                     </div>
@@ -5843,15 +6608,15 @@ export default function App() {
                   {isSubmittingOrder ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Submitting Cake Order...</span>
+                      <span>Submitting Order...</span>
                     </>
                   ) : (
                     <>
                       <CheckCircle2 className="w-4 h-4" />
                       <span>
                         {(parseFloat(orderAdvanceInput) || 0) > 0
-                          ? 'Submit Cake Order & Generate Advance Bill'
-                          : 'Submit Cake Order'}
+                          ? 'Submit Order & Generate Advance Bill'
+                          : 'Submit Order'}
                       </span>
                     </>
                   )}
@@ -6111,6 +6876,29 @@ export default function App() {
                     }`}
                   >
                     {adminOrdersDashboardData.targetDateOrders.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                onClick={() => setAdminTab('item-orders')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold transition-all ${
+                  adminTab === 'item-orders'
+                    ? 'bg-purple-700 text-white shadow-sm'
+                    : 'bg-[#FAF8F5] text-slate-600 hover:text-purple-900 border border-purple-100'
+                }`}
+              >
+                <Package className="w-4 h-4" />
+                <span>Other Item Orders</span>
+                {otherOrdersDashboardData.length > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                      adminTab === 'item-orders'
+                        ? 'bg-white text-purple-800'
+                        : 'bg-purple-100 text-purple-800'
+                    }`}
+                  >
+                    {otherOrdersDashboardData.length}
                   </span>
                 )}
               </button>
@@ -6395,7 +7183,24 @@ export default function App() {
                     Totals for the selected date range and shop filter.
                   </p>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div
+                  className={`grid grid-cols-1 ${
+                    isAdmin ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3'
+                  } gap-3`}
+                >
+                  {isAdmin && (
+                    <div className="rounded-xl border border-purple-200 bg-purple-50 p-4">
+                      <p className="text-xs font-semibold uppercase tracking-wider text-purple-700">
+                        Online Total
+                      </p>
+                      <p className="mt-1 text-xl font-extrabold text-purple-950">
+                        ₹{analyticsData.totalOnlineSales.toFixed(2)}
+                      </p>
+                      <p className="mt-1 text-xs text-purple-700">
+                        Zomato, Swiggy, and other online bills
+                      </p>
+                    </div>
+                  )}
                   {analyticsData.channelRows.map((channel) => (
                     <div
                       key={channel.id}
@@ -6503,6 +7308,10 @@ export default function App() {
                     <h3 className="font-bold text-purple-950 text-base">
                       Category-Wise Sales
                     </h3>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Order payments are assigned to their category on the bill date; totals and
+                      expenses use the amount received.
+                    </p>
                   </div>
                 </div>
 
@@ -6512,7 +7321,7 @@ export default function App() {
                       <tr className="bg-[#FAF8F5] border-b border-purple-100 text-xs uppercase tracking-wider text-slate-500">
                         <th className="py-3.5 px-5">Category</th>
                         <th className="py-3.5 px-4 text-right">Units Sold</th>
-                        <th className="py-3.5 px-4 text-right">Total Category Sale</th>
+                        <th className="py-3.5 px-4 text-right">Total Category Value</th>
                         {!isAllShopsAnalyticsSelected && (
                           <>
                             <th className="py-3.5 px-4 text-center">Expense %</th>
@@ -6602,10 +7411,10 @@ export default function App() {
                 <div>
                   <h2 className="text-xl font-bold text-purple-950 flex items-center gap-2">
                     <ClipboardList className="w-5 h-5 text-purple-600" />
-                    Orders Dashboard
+                    Cake Orders Dashboard
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Viewing scheduled cake orders and daily kitchen breakdown.
+                    Viewing Cakes and Theme Cakes scheduled for the selected date.
                   </p>
                 </div>
 
@@ -6667,6 +7476,81 @@ export default function App() {
                 </div>
               </div>
 
+              {ordersToPrint.length > 0 && (
+                <div className="print-order-receipt">
+                  {ordersToPrint.map((order, orderIndex) => (
+                    <article
+                      key={order.id || `${order.order_ref}-${orderIndex}`}
+                      className="print-order-copy space-y-3"
+                    >
+                      <div className="border-b-2 border-slate-900 pb-3">
+                        <h1 className="text-2xl font-bold">Order Details</h1>
+                        <p className="mt-1 text-sm">
+                          Order date: {order.order_date || '—'}
+                          {order.order_time ? ` · ${formatTime12Hour(order.order_time)}` : ''}
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-2 gap-3 border-b border-slate-400 py-3 text-sm">
+                        <p><strong>Customer:</strong> {order.customer_name || '—'}</p>
+                        <p><strong>Phone:</strong> {order.contact_phone || '—'}</p>
+                        <p>
+                          <strong>Shop:</strong>{' '}
+                          {shops.find((shop) => String(shop.id) === String(order.shop_id))?.name ||
+                            'Unassigned shop'}
+                        </p>
+                        <p><strong>Status:</strong> {order.status || 'Pending'}</p>
+                      </div>
+                      <div className="space-y-3 py-3">
+                        {getOrderItems(order)
+                          .filter((line) => isCakeCategoryName(line.categoryName))
+                          .map((line, index) => (
+                            <div
+                              key={`${line.itemName}-${index}`}
+                              className="break-inside-avoid border-b border-slate-300 pb-3"
+                            >
+                              <h2 className="text-lg font-bold">
+                                {line.flavor || line.itemName} · {line.categoryName}
+                              </h2>
+                              <p className="text-sm">
+                                Type: {line.type || 'Regular'} · Size: {line.size || '—'} · Qty:{' '}
+                                {line.quantity || 1}
+                              </p>
+                              {line.themeSpecs && (
+                                <p className="mt-1 text-sm">
+                                  <strong>Design:</strong> {line.themeSpecs}
+                                </p>
+                              )}
+                              {line.designImageUrl && (
+                                <img
+                                  src={line.designImageUrl}
+                                  alt="Cake design reference"
+                                  className="mt-2 h-24 w-24 rounded-lg border border-slate-400 object-contain"
+                                />
+                              )}
+                              {line.wishes && (
+                                <p className="mt-1 text-sm">
+                                  <strong>Writing:</strong> {line.wishes}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                      </div>
+                      <div className="space-y-1 border-t-2 border-slate-900 pt-3 text-right text-sm">
+                        <p><strong>Total:</strong> ₹{Number(order.total_amount || 0).toFixed(2)}</p>
+                        <p>
+                          <strong>Paid:</strong> ₹
+                          {(order.status === 'Settled'
+                            ? Number(order.total_amount) || 0
+                            : Number(order.advance_paid) || 0
+                          ).toFixed(2)}
+                        </p>
+                        <p><strong>Due:</strong> ₹{Number(order.balance_due || 0).toFixed(2)}</p>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+
               {/* Scheduled Cakes Table */}
               <div className="bg-white border border-purple-100 shadow-xs rounded-2xl overflow-hidden">
                 <div className="p-5 border-b border-purple-100 flex flex-wrap items-center justify-between gap-2">
@@ -6674,10 +7558,23 @@ export default function App() {
                     <Clock className="w-4 h-4 text-purple-600" />
                     Scheduled Cakes for {formatLongDate(adminOrdersDate)}
                   </h3>
-                  <span className="text-xs font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-3 py-1 rounded-full">
-                    {adminOrdersDashboardData.targetDateOrders.length}{' '}
-                    {adminOrdersDashboardData.targetDateOrders.length === 1 ? 'order' : 'orders'}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handlePrintOrders(adminOrdersDashboardData.targetDateOrders)
+                      }
+                      disabled={adminOrdersDashboardData.targetDateOrders.length === 0}
+                      className="no-print inline-flex items-center gap-1.5 rounded-xl bg-purple-700 px-3 py-2 text-xs font-semibold text-white hover:bg-purple-600 disabled:cursor-not-allowed disabled:bg-slate-300"
+                    >
+                      <Printer className="h-3.5 w-3.5" />
+                      Print All Orders
+                    </button>
+                    <span className="text-xs font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-3 py-1 rounded-full">
+                      {adminOrdersDashboardData.targetDateOrders.length}{' '}
+                      {adminOrdersDashboardData.targetDateOrders.length === 1 ? 'order' : 'orders'}
+                    </span>
+                  </div>
                 </div>
 
                 {adminOrdersDashboardData.targetDateOrders.length === 0 ? (
@@ -6707,7 +7604,9 @@ export default function App() {
                       <tbody className="divide-y divide-purple-50 text-sm">
                         {adminOrdersDashboardData.targetDateOrders.map((order) => {
                           const orderShop = shops.find((s) => String(s.id) === String(order.shop_id));
-                          const isTheme = (order.order_type || 'Regular') === 'Theme';
+                          const cakeOrderItems = getOrderItems(order).filter((line) =>
+                            isCakeCategoryName(line.categoryName)
+                          );
                           const paidAmt =
                             order.status === 'Settled'
                               ? Number(order.total_amount) || 0
@@ -6727,46 +7626,72 @@ export default function App() {
                               </td>
 
                               <td data-label="Cake Details" className="py-3.5 px-4 min-w-[210px]">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="font-bold text-slate-900">
-                                    {order.cake_flavor || order.order_ref}
-                                  </span>
-                                  <span
-                                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
-                                      isTheme
-                                        ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                        : 'bg-purple-50 text-purple-800 border-purple-200'
-                                    }`}
-                                  >
-                                    {isTheme ? 'Theme' : 'Regular'}
-                                  </span>
+                                <div className="space-y-2">
+                                  {cakeOrderItems.map((line, index) => {
+                                    const isThemeLine =
+                                      line.type === 'Theme' ||
+                                      line.categoryName?.trim().toLowerCase() === 'theme cakes';
+                                    return (
+                                      <div
+                                        key={`${line.itemName}-${index}`}
+                                        className="rounded-lg bg-[#FAF8F5] p-2"
+                                      >
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="font-bold text-slate-900">
+                                            {line.flavor || line.itemName}
+                                          </span>
+                                          <span className="rounded-md border border-purple-200 bg-purple-50 px-2 py-0.5 text-[10px] font-bold text-purple-800">
+                                            {line.categoryName}
+                                          </span>
+                                          <span
+                                            className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                                              isThemeLine
+                                                ? 'border-amber-200 bg-amber-50 text-amber-800'
+                                                : 'border-purple-200 bg-purple-50 text-purple-800'
+                                            }`}
+                                          >
+                                            {isThemeLine ? 'Theme' : 'Regular'}
+                                          </span>
+                                        </div>
+                                        <p className="mt-0.5 text-xs text-slate-500">
+                                          {line.size ? `Size: ${line.size} · ` : ''}
+                                          Qty: {line.quantity || 1}
+                                        </p>
+                                        {line.themeSpecs && (
+                                          <p className="mt-1 rounded-lg border border-purple-100 bg-purple-50/70 px-2 py-1 text-xs text-purple-900">
+                                            <span className="font-bold">Design:</span>{' '}
+                                            {line.themeSpecs}
+                                          </p>
+                                        )}
+                                        {line.designImageUrl && (
+                                          <img
+                                            src={line.designImageUrl}
+                                            alt="Cake design reference"
+                                            className="mt-2 h-24 w-24 rounded-lg border border-purple-200 object-cover"
+                                          />
+                                        )}
+                                      </div>
+                                    );
+                                  })}
                                 </div>
-                                {order.cake_size && (
-                                  <p className="text-xs text-slate-500 mt-0.5">
-                                    Size: <strong className="text-slate-700">{order.cake_size}</strong>
-                                  </p>
-                                )}
-                                {isTheme && order.theme_specs && (
-                                  <p className="text-xs text-purple-900 bg-purple-50/70 border border-purple-100 rounded-lg px-2 py-1 mt-1.5">
-                                    <span className="font-bold">Design:</span> {order.theme_specs}
-                                  </p>
-                                )}
-                                {isTheme && order.design_image_url && (
-                                  <img
-                                    src={order.design_image_url}
-                                    alt="Cake design reference"
-                                    className="mt-2 h-24 w-24 rounded-lg border border-purple-200 object-cover"
-                                  />
-                                )}
                               </td>
 
                               <td data-label="Writing" className="py-3.5 px-4 max-w-[180px]">
-                                {order.wishes_on_cake ? (
-                                  <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-2.5 py-1.5 text-xs text-amber-950">
-                                    <span className="block text-[9px] font-bold uppercase tracking-wider text-amber-700">
-                                      Wishes on Cake:
-                                    </span>
-                                    <span className="font-semibold">"{order.wishes_on_cake}"</span>
+                                {cakeOrderItems.some((line) => line.wishes) ? (
+                                  <div className="space-y-1.5">
+                                    {cakeOrderItems
+                                      .filter((line) => line.wishes)
+                                      .map((line, index) => (
+                                        <div
+                                          key={`${line.itemName}-wish-${index}`}
+                                          className="rounded-xl border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-xs text-amber-950"
+                                        >
+                                          <span className="block text-[9px] font-bold uppercase tracking-wider text-amber-700">
+                                            {line.itemName}
+                                          </span>
+                                          <span className="font-semibold">"{line.wishes}"</span>
+                                        </div>
+                                      ))}
                                   </div>
                                 ) : (
                                   <span className="text-xs text-slate-400">—</span>
@@ -6813,7 +7738,19 @@ export default function App() {
                                 <div className="inline-flex flex-wrap items-center gap-1.5">
                                   <button
                                     type="button"
-                                    onClick={() => setEditingOrder({ ...order })}
+                                    onClick={() =>
+                                      setEditingOrder({
+                                        ...order,
+                                        isCustomSize: Boolean(
+                                          order.cake_size &&
+                                            !availableCakeSizes.some(
+                                              (size) =>
+                                                size.toLowerCase() ===
+                                                order.cake_size.trim().toLowerCase()
+                                            )
+                                        )
+                                      })
+                                    }
                                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-semibold cursor-pointer"
                                   >
                                     <Edit3 className="w-3.5 h-3.5" />
@@ -6880,6 +7817,252 @@ export default function App() {
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {adminTab === 'item-orders' && (
+            <div className="print-order-list-root space-y-5 rounded-2xl border border-purple-100 bg-white p-5 shadow-xs">
+              <div className="flex flex-wrap items-end justify-between gap-3 border-b border-purple-100 pb-4">
+                <div>
+                  <h2 className="text-xl font-bold text-purple-950">Other Item Orders</h2>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Orders excluding Cakes and Theme Cakes, with item categories and quantities.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="no-print inline-flex items-center gap-2 rounded-xl bg-purple-700 px-4 py-2 text-sm font-semibold text-white hover:bg-purple-600"
+                >
+                  <Printer className="h-4 w-4" />
+                  Print Orders
+                </button>
+              </div>
+
+              <div className="no-print grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                <label className="text-xs font-semibold text-slate-600">
+                  From date
+                  <input
+                    type="date"
+                    value={otherOrdersStartDate}
+                    onChange={(event) => setOtherOrdersStartDate(event.target.value)}
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  To date
+                  <input
+                    type="date"
+                    min={otherOrdersStartDate || undefined}
+                    value={otherOrdersEndDate}
+                    onChange={(event) => setOtherOrdersEndDate(event.target.value)}
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Category
+                  <select
+                    value={otherOrdersCategoryFilter}
+                    onChange={(event) => {
+                      setOtherOrdersCategoryFilter(event.target.value);
+                      setOtherOrdersFlavorFilter('ALL');
+                    }}
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
+                  >
+                    <option value="ALL">All categories</option>
+                    {otherOrderCategoryOptions.map((category) => (
+                      <option key={category} value={category}>
+                        {category}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Flavor / item group
+                  <select
+                    value={otherOrdersFlavorFilter}
+                    onChange={(event) => setOtherOrdersFlavorFilter(event.target.value)}
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
+                  >
+                    <option value="ALL">All flavors / groups</option>
+                    {otherOrderFlavorOptions.map((flavor) => (
+                      <option key={flavor} value={flavor}>
+                        {flavor}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Sort by
+                  <select
+                    value={otherOrdersSort}
+                    onChange={(event) => setOtherOrdersSort(event.target.value)}
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm"
+                  >
+                    <option value="date-desc">Date: newest first</option>
+                    <option value="date-asc">Date: oldest first</option>
+                    <option value="category">Category</option>
+                    <option value="flavor">Flavor / item group</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="text-xs font-semibold text-slate-500">
+                {otherOrdersDashboardData.length}{' '}
+                {otherOrdersDashboardData.length === 1 ? 'order' : 'orders'}
+              </div>
+
+              {otherOrdersDashboardData.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-purple-200 bg-[#FAF8F5] px-4 py-10 text-center">
+                  <Package className="mx-auto mb-2 h-8 w-8 text-purple-300" />
+                  <p className="text-sm font-semibold text-purple-950">
+                    No matching item orders
+                  </p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-purple-100 bg-[#FAF8F5] text-[11px] uppercase tracking-wider text-slate-500">
+                        <th className="px-3 py-3">Order date</th>
+                        <th className="px-3 py-3">Customer / Contact</th>
+                        <th className="px-3 py-3">Items and categories</th>
+                        <th className="px-3 py-3">Status</th>
+                        <th className="px-3 py-3 text-right">Total / Paid / Due</th>
+                        <th className="no-print px-3 py-3 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-purple-50">
+                      {otherOrdersDashboardData.map((order) => {
+                        const paid =
+                          order.status === 'Settled'
+                            ? Number(order.total_amount) || 0
+                            : Number(order.advance_paid) || 0;
+                        const due =
+                          order.status === 'Settled' ? 0 : Number(order.balance_due) || 0;
+                        return (
+                          <tr key={order.id} className="align-top">
+                            <td className="whitespace-nowrap px-3 py-3">
+                              <strong>{order.order_date || '—'}</strong>
+                              {order.order_time && (
+                                <span className="block text-xs text-slate-500">
+                                  {formatTime12Hour(order.order_time)}
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-3 py-3">
+                              <strong className="block">{order.customer_name || '—'}</strong>
+                              <span className="text-xs text-slate-500">
+                                {order.contact_phone || '—'}
+                              </span>
+                            </td>
+                            <td className="min-w-[280px] px-3 py-3">
+                              <div className="space-y-2">
+                                {order.visibleOrderItems.map((line, index) => (
+                                  <div
+                                    key={`${line.itemId || line.itemName}-${index}`}
+                                    className="rounded-lg bg-[#FAF8F5] px-2.5 py-2"
+                                  >
+                                    <strong className="block">
+                                      {line.categoryName || 'Uncategorized'} ·{' '}
+                                      {line.itemName || line.flavor || 'Item'}
+                                      {line.size ? ` (${line.size})` : ''}
+                                    </strong>
+                                    <span className="text-xs text-slate-600">
+                                      {line.flavor ? `${line.flavor} · ` : ''}
+                                      Qty {line.quantity || 1} × ₹
+                                      {Number(line.unitPrice || 0).toFixed(2)} = ₹
+                                      {Number(line.subtotal || 0).toFixed(2)}
+                                    </span>
+                                    {line.description && (
+                                      <p className="mt-1 whitespace-pre-wrap text-xs text-slate-700">
+                                        Description: {line.description}
+                                      </p>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </td>
+                            <td className="px-3 py-3">{order.status || 'Pending'}</td>
+                            <td className="whitespace-nowrap px-3 py-3 text-right font-mono text-xs">
+                              <span className="block font-bold">
+                                ₹{Number(order.total_amount || 0).toFixed(2)}
+                              </span>
+                              <span className="text-emerald-700">Paid ₹{paid.toFixed(2)}</span>
+                              <span className="block text-rose-700">Due ₹{due.toFixed(2)}</span>
+                            </td>
+                            <td className="no-print whitespace-nowrap px-3 py-3 text-right">
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openOtherOrderEditor(order)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteOrder(order)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  Delete
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <section className="rounded-2xl border border-purple-100 bg-white p-5 space-y-4">
+                <div>
+                  <h3 className="flex items-center gap-2 text-base font-bold text-purple-950">
+                    <BarChart3 className="h-4 w-4 text-amber-600" />
+                    Orders &amp; Size Breakdown
+                  </h3>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Grouped by category and item for the currently filtered orders.
+                  </p>
+                </div>
+                {otherOrderSizeBreakdown.length === 0 ? (
+                  <p className="text-xs text-slate-400">
+                    No item breakdown available for these filters.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {otherOrderSizeBreakdown.map((item) => (
+                      <div
+                        key={`${item.category}-${item.itemGroup}`}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-purple-100 bg-[#FAF8F5] px-4 py-3"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="text-sm font-bold text-purple-950">
+                            {item.category} · {item.itemGroup}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {item.sizes.map(({ size, count }) => (
+                              <span
+                                key={size}
+                                className="rounded-md border border-purple-200 bg-purple-100/80 px-2.5 py-0.5 text-xs font-semibold text-purple-900"
+                              >
+                                {size}: {count}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                        <span className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-bold text-rose-700">
+                          {item.totalCount} item(s)
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
             </div>
           )}
 
@@ -9211,22 +10394,38 @@ export default function App() {
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
                     Quantity / Size *
                   </label>
-                  <input
-                    type="text"
-                    required
-                    list="edit-order-size-options"
-                    placeholder="Select or type custom size"
-                    value={editingOrder.cake_size || ''}
+                  <select
+                    required={!editingOrder.isCustomSize}
+                    value={editingOrder.isCustomSize ? '__CUSTOM__' : editingOrder.cake_size || ''}
                     onChange={(e) =>
-                      setEditingOrder((prev) => ({ ...prev, cake_size: e.target.value }))
+                      setEditingOrder((prev) => ({
+                        ...prev,
+                        cake_size: e.target.value === '__CUSTOM__' ? '' : e.target.value,
+                        isCustomSize: e.target.value === '__CUSTOM__'
+                      }))
                     }
                     className="w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
-                  />
-                  <datalist id="edit-order-size-options">
+                  >
+                    <option value="">Choose a size</option>
                     {availableCakeSizes.map((sz) => (
-                      <option key={sz} value={sz} />
+                      <option key={sz} value={sz}>
+                        {sz}
+                      </option>
                     ))}
-                  </datalist>
+                    <option value="__CUSTOM__">+ Add custom size</option>
+                  </select>
+                  {editingOrder.isCustomSize && (
+                    <input
+                      type="text"
+                      required
+                      placeholder="Enter custom size"
+                      value={editingOrder.cake_size || ''}
+                      onChange={(e) =>
+                        setEditingOrder((prev) => ({ ...prev, cake_size: e.target.value }))
+                      }
+                      className="mt-2 w-full bg-white border border-purple-300 rounded-xl px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-purple-600"
+                    />
+                  )}
                 </div>
               </div>
 
@@ -9317,6 +10516,256 @@ export default function App() {
                     </>
                   ) : (
                     <span>Save Changes</span>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {editingOtherOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[2px]">
+          <div className="max-h-[90vh] w-full max-w-2xl space-y-4 overflow-y-auto rounded-2xl border border-purple-200 bg-white p-5 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-purple-100 pb-3">
+              <h3 className="flex items-center gap-2 text-base font-bold text-purple-950">
+                <Edit3 className="h-4 w-4 text-purple-600" />
+                Edit Other Item Order
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingOtherOrder(null)}
+                className="cursor-pointer rounded-lg bg-[#FAF8F5] p-1.5 text-slate-600 hover:bg-purple-100"
+                aria-label="Close edit order"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUpdateOtherOrder} className="space-y-3.5">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="text-xs font-semibold text-slate-600">
+                  Customer Name *
+                  <input
+                    type="text"
+                    required
+                    value={editingOtherOrder.customer_name || ''}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        customer_name: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Contact Phone *
+                  <input
+                    type="tel"
+                    required
+                    value={editingOtherOrder.contact_phone || ''}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        contact_phone: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Order Date *
+                  <input
+                    type="date"
+                    required
+                    value={editingOtherOrder.order_date || ''}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        order_date: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Order Time
+                  <input
+                    type="time"
+                    value={editingOtherOrder.order_time || ''}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        order_time: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Category *
+                  <select
+                    required
+                    value={editingOtherOrder.editCategoryName || ''}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        editCategoryName: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  >
+                    <option value="">-- Choose category --</option>
+                    {!categories.some(
+                      (category) =>
+                        category.name === editingOtherOrder.editCategoryName &&
+                        !isCakeCategoryName(category.name)
+                    ) &&
+                      editingOtherOrder.editCategoryName && (
+                        <option value={editingOtherOrder.editCategoryName}>
+                          {editingOtherOrder.editCategoryName}
+                        </option>
+                      )}
+                    {categories
+                      .filter((category) => !isCakeCategoryName(category.name))
+                      .map((category) => (
+                        <option key={category.id} value={category.name}>
+                          {category.name}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Item / Type *
+                  <input
+                    type="text"
+                    required
+                    value={editingOtherOrder.editItemName || ''}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        editItemName: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Flavor / Item Group
+                  <input
+                    type="text"
+                    value={editingOtherOrder.editFlavor || ''}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        editFlavor: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Size
+                  <input
+                    type="text"
+                    value={editingOtherOrder.editSize || ''}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        editSize: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Quantity *
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    required
+                    value={editingOtherOrder.editQuantity || ''}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        editQuantity: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Total Amount (₹) *
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required
+                    value={editingOtherOrder.total_amount ?? ''}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        total_amount: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm font-bold text-purple-950 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+                <label className="text-xs font-semibold text-slate-600">
+                  Advance Paid (₹)
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={editingOtherOrder.advance_paid ?? 0}
+                    onChange={(event) =>
+                      setEditingOtherOrder((prev) => ({
+                        ...prev,
+                        advance_paid: event.target.value
+                      }))
+                    }
+                    className="mt-1 w-full rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm font-bold text-purple-950 focus:border-purple-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+              </div>
+
+              <label className="block text-xs font-semibold text-slate-600">
+                Description
+                <textarea
+                  rows={3}
+                  value={editingOtherOrder.editDescription || ''}
+                  onChange={(event) =>
+                    setEditingOtherOrder((prev) => ({
+                      ...prev,
+                      editDescription: event.target.value
+                    }))
+                  }
+                  className="mt-1 w-full resize-y rounded-xl border border-purple-200 bg-[#FAF8F5] px-3 py-2 text-sm text-slate-900 focus:border-purple-600 focus:bg-white focus:outline-none"
+                />
+              </label>
+
+              <div className="flex items-center justify-end gap-2 border-t border-purple-100 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setEditingOtherOrder(null)}
+                  className="cursor-pointer rounded-xl bg-slate-100 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingOtherOrderEdit}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-purple-700 px-4 py-2 text-xs font-bold text-white hover:bg-purple-600 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400"
+                >
+                  {isSavingOtherOrderEdit ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Saving...
+                    </>
+                  ) : (
+                    'Save Changes'
                   )}
                 </button>
               </div>
