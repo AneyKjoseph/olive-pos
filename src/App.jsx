@@ -639,6 +639,34 @@ export default function App() {
 
   const supabase = useMemo(() => new SupabaseService(sbUrl, sbKey), [sbUrl, sbKey]);
   const [isLiveSupabase, setIsLiveSupabase] = useState(false);
+  const [databaseConnectionStatus, setDatabaseConnectionStatus] = useState('checking');
+
+  useEffect(() => {
+    if (isAdminAuthenticated) return undefined;
+
+    let isCurrentCheck = true;
+    if (!supabase.isConfigured()) {
+      setDatabaseConnectionStatus('disconnected');
+      return () => {
+        isCurrentCheck = false;
+      };
+    }
+
+    setDatabaseConnectionStatus('checking');
+    supabase
+      .request('app_users?select=id&limit=1')
+      .then(() => {
+        if (isCurrentCheck) setDatabaseConnectionStatus('connected');
+      })
+      .catch((error) => {
+        console.error('Unable to verify database connection:', error);
+        if (isCurrentCheck) setDatabaseConnectionStatus('disconnected');
+      });
+
+    return () => {
+      isCurrentCheck = false;
+    };
+  }, [supabase, isAdminAuthenticated]);
 
   // Core Shared Catalog Data States (Common to all shops)
   const [categories, setCategories] = useState([]);
@@ -655,6 +683,7 @@ export default function App() {
   const [orderContactPhoneInput, setOrderContactPhoneInput] = useState('');
   const [orderDateTimeInput, setOrderDateTimeInput] = useState(() => `${getLocalDateStr()}T18:00`);
   const [orderCategoryId, setOrderCategoryId] = useState('');
+  const [orderCakeTypeInput, setOrderCakeTypeInput] = useState('Regular');
   const [orderCakeFlavorInput, setOrderCakeFlavorInput] = useState('');
   const [orderCustomFlavorInput, setOrderCustomFlavorInput] = useState('');
   const [orderCakeSizeInput, setOrderCakeSizeInput] = useState('');
@@ -1095,6 +1124,14 @@ export default function App() {
 
   const distinctShops = useMemo(() => getDistinctByName(shops), [shops]);
   const distinctCategories = useMemo(() => getDistinctByName(categories), [categories]);
+  const orderFormCategories = useMemo(
+    () =>
+      distinctCategories.filter(
+        (category) =>
+          !['theme cake', 'theme cakes'].includes((category.name || '').trim().toLowerCase())
+      ),
+    [distinctCategories]
+  );
 
   const assignCategorySubcategories = useMemo(() => {
     if (!assignCategoryId) return [];
@@ -2321,11 +2358,8 @@ export default function App() {
   );
   const isCakeOrderMode =
     isCakeCategoryName(selectedOrderCategory?.name) || categories.length === 0;
-  const isThemeCakeOrder =
-    ['theme cake', 'theme cakes'].includes(
-      (selectedOrderCategory?.name || '').trim().toLowerCase()
-    );
-  const orderTypeInput = isThemeCakeOrder ? 'Theme' : 'Regular';
+  const isThemeCakeOrder = orderCakeTypeInput === 'Theme';
+  const orderTypeInput = orderCakeTypeInput;
   const orderLineCatalogItems = items.filter(
     (item) =>
       (!orderCategoryId || String(item.category_id) === String(orderCategoryId)) &&
@@ -2803,6 +2837,7 @@ export default function App() {
       setOrderCustomerNameInput('');
       setOrderContactPhoneInput('');
       setOrderCategoryId('');
+      setOrderCakeTypeInput('Regular');
       setOrderCakeFlavorInput('');
       setOrderCustomFlavorInput('');
       setOrderCakeSizeInput('');
@@ -5269,6 +5304,31 @@ export default function App() {
             <p className="text-xs text-slate-500">
               Sign in with your Username & Password to access the POS system.
             </p>
+            <div
+              role="status"
+              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold ${
+                databaseConnectionStatus === 'connected'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  : databaseConnectionStatus === 'disconnected'
+                    ? 'border-rose-200 bg-rose-50 text-rose-800'
+                    : 'border-slate-200 bg-slate-50 text-slate-600'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  databaseConnectionStatus === 'connected'
+                    ? 'bg-emerald-500'
+                    : databaseConnectionStatus === 'disconnected'
+                      ? 'bg-rose-500'
+                      : 'bg-slate-400'
+                }`}
+              />
+              {databaseConnectionStatus === 'connected'
+                ? 'Database connected'
+                : databaseConnectionStatus === 'disconnected'
+                  ? 'Database not connected. Please contact Admin.'
+                  : 'Checking database connection...'}
+            </div>
           </div>
 
           <form onSubmit={handleAdminLogin} className="space-y-4">
@@ -6471,8 +6531,12 @@ export default function App() {
                 {/* Order Snapshot Strip */}
                 {(() => {
                   const snapCategory =
-                    categories.find((c) => String(c.id) === String(orderCategoryId))?.name ||
-                    'Not selected';
+                    isCakeOrderMode
+                      ? orderTypeInput === 'Theme'
+                        ? 'Theme Cakes'
+                        : 'Cakes'
+                      : categories.find((c) => String(c.id) === String(orderCategoryId))?.name ||
+                        'Not selected';
                   const snapFlavor =
                     orderCakeFlavorInput === '__CUSTOM__'
                       ? orderCustomFlavorInput.trim() || 'Not selected'
@@ -6553,10 +6617,20 @@ export default function App() {
                     Choose Category *
                   </label>
                   <select
-                    required={distinctCategories.length > 0}
+                    required={orderFormCategories.length > 0}
                     value={orderCategoryId}
                     onChange={(e) => {
                       setOrderCategoryId(e.target.value);
+                      const nextCategory = categories.find(
+                        (category) => String(category.id) === String(e.target.value)
+                      );
+                      setOrderCakeTypeInput(
+                        ['theme cake', 'theme cakes'].includes(
+                          (nextCategory?.name || '').trim().toLowerCase()
+                        )
+                          ? 'Theme'
+                          : 'Regular'
+                      );
                       setOrderTotalInput('');
                       setOrderLineSubcategoryId('');
                       setOrderLineItemId('');
@@ -6572,13 +6646,29 @@ export default function App() {
                     className="w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
                   >
                     <option value="">-- Choose category --</option>
-                    {distinctCategories.map((cat) => (
+                    {orderFormCategories.map((cat) => (
                       <option key={cat.id} value={cat.id}>
                         {cat.name}
                       </option>
                     ))}
                   </select>
                 </div>
+                {isCakeOrderMode && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      Cake Type *
+                    </label>
+                    <select
+                      required
+                      value={orderCakeTypeInput}
+                      onChange={(e) => setOrderCakeTypeInput(e.target.value)}
+                      className="w-full bg-[#FAF8F5] border border-purple-200 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
+                    >
+                      <option value="Regular">Regular Cake</option>
+                      <option value="Theme">Theme Cake</option>
+                    </select>
+                  </div>
+                )}
                 {/* CUSTOMER NAME * & ORDER DATE & TIME * */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
