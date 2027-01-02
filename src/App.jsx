@@ -83,16 +83,18 @@ class SupabaseService {
   async request(path, options = {}) {
     if (!this.isConfigured()) throw new Error('Supabase credentials not configured');
     const cleanPath = path.replace(/^\/+/, '');
+    const method = (options.method || 'GET').toUpperCase();
     const res = await fetch(`${this.url}/rest/v1/${cleanPath}`, {
-      cache: 'no-store',
       ...options,
       headers: {
         apikey: this.key,
         Authorization: `Bearer ${this.key}`,
         'Content-Type': 'application/json',
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        Pragma: 'no-cache',
-        Prefer: options.prefer || 'return=representation',
+        ...(method === 'GET' || cleanPath.startsWith('rpc/')
+          ? {}
+          : {
+              Prefer: cleanPath.includes('select=') ? 'return=representation' : 'return=minimal'
+            }),
         ...(options.headers || {})
       }
     });
@@ -100,8 +102,9 @@ class SupabaseService {
       const errText = await res.text();
       throw new Error(`Supabase Error (${res.status}): ${errText}`);
     }
-    if (res.status === 204) return null;
-    return res.json();
+    if (res.status === 204 || res.headers.get('content-length') === '0') return null;
+    const body = await res.text();
+    return body ? JSON.parse(body) : null;
   }
 }
 
@@ -121,10 +124,7 @@ const createEmptyAnalyticsData = () => ({
     billCount: 0,
     totalSales: 0
   })),
-  categoryRows: [],
   shopRows: [],
-  shopTrendRows: [],
-  categoryTrendRows: [],
   allShopsCombinedSales: 0,
   allShopsCombinedCash: 0,
   allShopsCombinedUpi: 0,
@@ -133,12 +133,7 @@ const createEmptyAnalyticsData = () => ({
   totalOnlineSales: 0,
   grandTotalSales: 0,
   grandTotalExpense: 0,
-  grandNetRevenue: 0,
-  totalAllShopsStock: 0
-});
-const createEmptyAnalyticsTrendData = () => ({
-  shopTrendRows: [],
-  categoryTrendRows: []
+  grandNetRevenue: 0
 });
 const getBillSalesChannel = (bill) =>
   BILL_SALES_CHANNELS.some((channel) => channel.id === bill?.sales_channel)
@@ -268,287 +263,6 @@ const loadActiveSession = () => {
     return null;
   }
 };
-
-const SALES_TREND_COLORS = [
-  '#6d28d9',
-  '#d97706',
-  '#059669',
-  '#2563eb',
-  '#e11d48',
-  '#0891b2',
-  '#65a30d',
-  '#9333ea'
-];
-
-function ShopSalesTrendChart({ rows, buckets, granularity }) {
-  const seriesMap = new Map();
-  rows.forEach((row) => {
-    const key = String(row.shopId ?? row.shopName);
-    if (!seriesMap.has(key)) {
-      seriesMap.set(key, { key, label: row.shopName || 'Unassigned shop', values: new Map() });
-    }
-    const series = seriesMap.get(key);
-    const dateBucket = row.bucket.slice(0, 10);
-    const bucket =
-      granularity === 'hourly'
-        ? row.bucket
-        : granularity === 'daily'
-        ? dateBucket
-        : granularity === 'monthly'
-        ? dateBucket.slice(0, 7)
-        : dateBucket.slice(0, 4);
-    series.values.set(
-      bucket,
-      (series.values.get(bucket) || 0) + (Number(row.totalSales) || 0)
-    );
-  });
-  const series = Array.from(seriesMap.values());
-
-  if (buckets.length === 0 || series.length === 0) {
-    return (
-      <div className="rounded-2xl border border-purple-100 bg-white p-5">
-        <h3 className="text-sm font-bold text-purple-950">Shop-wise Sales</h3>
-        <p className="mt-4 text-xs text-slate-400">No sales data for this period.</p>
-      </div>
-    );
-  }
-
-  const padding = { top: 18, right: 24, bottom: 46, left: 82 };
-  const width = Math.max(
-    900,
-    padding.left + padding.right + Math.max(0, buckets.length - 1) * 80
-  );
-  const height = 300;
-  const plotWidth = width - padding.left - padding.right;
-  const plotHeight = height - padding.top - padding.bottom;
-  const maxSales = series.reduce(
-    (max, entry) =>
-      buckets.reduce(
-        (seriesMax, bucket) => Math.max(seriesMax, entry.values.get(bucket) || 0),
-        max
-      ),
-    0
-  );
-  const yMax = maxSales > 0 ? maxSales : 1;
-  const y = (value) => padding.top + plotHeight - (value / yMax) * plotHeight;
-  const tickStep = Math.max(1, Math.ceil(buckets.length / 8));
-  const visibleTicks = buckets
-    .map((bucket, index) => ({ bucket, index }))
-    .filter(({ index }) => index % tickStep === 0 || index === buckets.length - 1);
-  const formatBucket = (bucket) => {
-    if (granularity === 'hourly') return bucket.slice(-5);
-    if (granularity === 'daily') return bucket.slice(5, 10);
-    if (granularity === 'monthly') return `${bucket.slice(5, 7)}/${bucket.slice(2, 4)}`;
-    return bucket;
-  };
-  const formatAmount = (value) => `₹${Math.round(value).toLocaleString('en-IN')}`;
-  const x = (index) =>
-    padding.left +
-    (buckets.length === 1 ? plotWidth / 2 : (index / (buckets.length - 1)) * plotWidth);
-
-  return (
-    <div className="min-w-0 rounded-2xl border border-purple-100 bg-white p-5">
-      <h3 className="text-sm font-bold text-purple-950">Shop-wise Sales</h3>
-      <div className="mt-3 w-full overflow-x-auto">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          role="img"
-          aria-label={`Shop-wise sales trend by ${granularity}`}
-          className="h-64"
-          style={{ width, minWidth: '100%' }}
-        >
-          {[0, 0.25, 0.5, 0.75, 1].map((fraction) => {
-            const value = yMax * fraction;
-            const gridY = y(value);
-            return (
-              <g key={fraction}>
-                <line
-                  x1={padding.left}
-                  x2={width - padding.right}
-                  y1={gridY}
-                  y2={gridY}
-                  stroke="#e9d5ff"
-                  strokeDasharray="3 4"
-                />
-                <text
-                  x={padding.left - 10}
-                  y={gridY + 4}
-                  textAnchor="end"
-                  fontSize="11"
-                  fill="#64748b"
-                >
-                  {formatAmount(value)}
-                </text>
-              </g>
-            );
-          })}
-          {series.map((entry, seriesIndex) => {
-            const points = buckets.map((bucket, index) => ({
-              x: x(index),
-              y: y(entry.values.get(bucket) || 0),
-              value: entry.values.get(bucket) || 0,
-              bucket
-            }));
-            const path = points
-              .map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x} ${point.y}`)
-              .join(' ');
-            const color = SALES_TREND_COLORS[seriesIndex % SALES_TREND_COLORS.length];
-            return (
-              <g key={entry.key}>
-                <path
-                  d={path}
-                  fill="none"
-                  stroke={color}
-                  strokeWidth="2.5"
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                />
-                {points.length <= 60 &&
-                  points.map((point) => (
-                    <circle
-                      key={point.bucket}
-                      cx={point.x}
-                      cy={point.y}
-                      r="3"
-                      fill={color}
-                    >
-                      <title>
-                        {entry.label} · {point.bucket}: {formatAmount(point.value)}
-                      </title>
-                    </circle>
-                  ))}
-              </g>
-            );
-          })}
-          {visibleTicks.map(({ bucket, index }) => (
-            <text
-              key={bucket}
-              x={x(index)}
-              y={height - 12}
-              textAnchor="middle"
-              fontSize="11"
-              fill="#64748b"
-            >
-              {formatBucket(bucket)}
-            </text>
-          ))}
-        </svg>
-      </div>
-      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
-        {series.map((entry, index) => (
-          <span key={entry.key} className="inline-flex items-center gap-1.5 text-xs text-slate-600">
-            <span
-              className="h-2.5 w-2.5 rounded-full"
-              style={{ backgroundColor: SALES_TREND_COLORS[index % SALES_TREND_COLORS.length] }}
-            />
-            {entry.label}
-          </span>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function CategorySalesPieChart({ rows }) {
-  const categoryMap = new Map();
-  rows.forEach((row) => {
-    const key = String(row.categoryId ?? row.categoryName);
-    const existing = categoryMap.get(key);
-    if (existing) {
-      existing.totalSales += Number(row.totalSales) || 0;
-    } else {
-      categoryMap.set(key, {
-        key,
-        label: row.categoryName || 'Uncategorized',
-        totalSales: Number(row.totalSales) || 0
-      });
-    }
-  });
-  const categories = Array.from(categoryMap.values())
-    .filter((category) => category.totalSales > 0)
-    .sort((a, b) => b.totalSales - a.totalSales);
-  const totalSales = categories.reduce((total, category) => total + category.totalSales, 0);
-
-  if (categories.length === 0 || totalSales <= 0) {
-    return (
-      <div className="rounded-2xl border border-purple-100 bg-white p-5">
-        <h3 className="text-sm font-bold text-purple-950">Category-wise Sales</h3>
-        <p className="mt-4 text-xs text-slate-400">No sales data for this period.</p>
-      </div>
-    );
-  }
-
-  const center = 110;
-  const radius = 96;
-  let currentAngle = -Math.PI / 2;
-  const slices = categories.map((category, index) => {
-    const angle = (category.totalSales / totalSales) * Math.PI * 2;
-    const startAngle = currentAngle;
-    const endAngle = currentAngle + angle;
-    currentAngle = endAngle;
-    const startX = center + radius * Math.cos(startAngle);
-    const startY = center + radius * Math.sin(startAngle);
-    const endX = center + radius * Math.cos(endAngle);
-    const endY = center + radius * Math.sin(endAngle);
-    const largeArc = angle > Math.PI ? 1 : 0;
-    return {
-      ...category,
-      color: SALES_TREND_COLORS[index % SALES_TREND_COLORS.length],
-      percentage: (category.totalSales / totalSales) * 100,
-      path:
-        categories.length === 1
-          ? null
-          : `M ${center} ${center} L ${startX} ${startY} A ${radius} ${radius} 0 ${largeArc} 1 ${endX} ${endY} Z`
-    };
-  });
-  const formatAmount = (value) => `₹${Math.round(value).toLocaleString('en-IN')}`;
-
-  return (
-    <div className="min-w-0 rounded-2xl border border-purple-100 bg-white p-5">
-      <h3 className="text-sm font-bold text-purple-950">Category-wise Sales</h3>
-      <div className="mt-3 grid grid-cols-1 items-center gap-4 sm:grid-cols-[230px_minmax(0,1fr)]">
-        <svg
-          viewBox="0 0 220 220"
-          role="img"
-          aria-label="Category-wise sales pie chart"
-          className="mx-auto h-56 w-56"
-        >
-          {slices.map((slice) =>
-            slice.path ? (
-              <path key={slice.key} d={slice.path} fill={slice.color} stroke="white" strokeWidth="2">
-                <title>
-                  {slice.label}: {formatAmount(slice.totalSales)} ({slice.percentage.toFixed(1)}%)
-                </title>
-              </path>
-            ) : (
-              <circle key={slice.key} cx={center} cy={center} r={radius} fill={slice.color}>
-                <title>
-                  {slice.label}: {formatAmount(slice.totalSales)} (100%)
-                </title>
-              </circle>
-            )
-          )}
-        </svg>
-        <div className="max-h-56 space-y-2 overflow-y-auto">
-          {slices.map((slice) => (
-            <div key={slice.key} className="flex items-start justify-between gap-3 text-xs">
-              <span className="inline-flex min-w-0 items-center gap-2 text-slate-600">
-                <span
-                  className="mt-0.5 h-2.5 w-2.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: slice.color }}
-                />
-                <span className="break-words">{slice.label}</span>
-              </span>
-              <span className="shrink-0 text-right font-semibold text-slate-700">
-                {formatAmount(slice.totalSales)} · {slice.percentage.toFixed(1)}%
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
 
 export default function App() {
   const initialSession = useMemo(() => loadActiveSession(), []);
@@ -750,17 +464,9 @@ export default function App() {
 
   // Admin Sales Analytics & Generated Bills Tab Filters
   const [salesReportPeriod, setSalesReportPeriod] = useState('daily');
-  const [analyticsTrendGranularity, setAnalyticsTrendGranularity] = useState('auto');
-  const [analyticsTrendPeriod, setAnalyticsTrendPeriod] = useState('30');
   const [analyticsDate, setAnalyticsDate] = useState(() => {
     return getLocalDateStr();
   });
-  const [analyticsTrendStartDate, setAnalyticsTrendStartDate] = useState(() => {
-    const startDate = new Date();
-    startDate.setDate(startDate.getDate() - 29);
-    return getLocalDateStr(startDate);
-  });
-  const [analyticsTrendEndDate, setAnalyticsTrendEndDate] = useState(() => getLocalDateStr());
   const [analyticsStartDate, setAnalyticsStartDate] = useState(() => {
     const startDate = new Date();
     startDate.setDate(startDate.getDate() - 6);
@@ -770,9 +476,6 @@ export default function App() {
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [analyticsError, setAnalyticsError] = useState('');
   const [analyticsData, setAnalyticsData] = useState(createEmptyAnalyticsData);
-  const [analyticsTrendLoading, setAnalyticsTrendLoading] = useState(false);
-  const [analyticsTrendError, setAnalyticsTrendError] = useState('');
-  const [analyticsTrendData, setAnalyticsTrendData] = useState(createEmptyAnalyticsTrendData);
   const [billDateFilter, setBillDateFilter] = useState(() => {
     const now = new Date();
     const yyyy = now.getFullYear();
@@ -855,30 +558,33 @@ export default function App() {
   }, [isAdminAuthenticated]);
 
   // Fetch Data from Supabase if configured
+  const syncInFlightRef = useRef(false);
   const syncFromSupabase = async (silent = false) => {
     if (!supabase.isConfigured()) {
       setIsLiveSupabase(false);
       return;
     }
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
     try {
       const categoriesPromise = supabase.request(
         'categories?select=id,name,expense_percentage&order=name.asc'
       );
       const itemsPromise = supabase.request(
-        'items?select=id,name,category_id,subcategory_id,price,stock,is_displayed,available_shop_ids,updated_at&order=name.asc'
+        'items?select=id,name,category_id,subcategory_id,price,stock,is_displayed,available_shop_ids&order=name.asc'
       );
       const billsPromise = supabase.request(
         'bills?select=id,bill_number,total_amount,payment_method,sales_channel,shop_id,created_at,cash_amount,upi_amount&order=created_at.desc&limit=500'
       );
       const billItemsPromise = supabase.request(
-        'bill_items?select=id,bill_id,item_id,item_name,category_name,subcategory_name,quantity,unit_price,subtotal&order=created_at.desc&limit=2500'
+        'bill_items?select=bill_id,item_id,item_name,category_name,subcategory_name,quantity&order=created_at.desc&limit=2500'
       );
 
       const subcategoriesPromise = supabase
         .request('subcategories?select=id,category_id,name&order=name.asc')
         .catch(() => null);
       const shopsPromise = supabase
-        .request('shops?select=id,name,sales_profile_name,location&order=name.asc')
+        .request('shops?select=id,name,sales_profile_name&order=name.asc')
         .catch(() => null);
       const shopStocksPath =
         currentLoggedInUser?.role === 'shop-admin' && currentLoggedInUser.shop_id
@@ -890,11 +596,11 @@ export default function App() {
         .request('shop_category_expenses?select=id,shop_id,category_id,expense_percentage')
         .catch(() => null);
       const usersPromise = supabase
-        .request('app_users?select=id,username,password,role,shop_id&order=created_at.asc')
+        .request('app_users?select=id,username,role,shop_id&order=created_at.asc')
         .catch(() => null);
       const ordersPromise = supabase
         .request(
-          'orders?select=id,order_ref,order_type,customer_name,contact_phone,order_date,order_time,cake_flavor,cake_size,theme_specs,design_image_url,wishes_on_cake,total_amount,advance_paid,balance_due,status,shop_id,advance_bill_id,category_id,category_name,quantity,order_items,created_at&order=order_date.asc,created_at.desc'
+          'orders?select=id,order_ref,order_type,customer_name,contact_phone,order_date,order_time,cake_flavor,cake_size,theme_specs,design_image_url,wishes_on_cake,total_amount,advance_paid,balance_due,status,shop_id,category_id,category_name,quantity,order_items&order=order_date.asc,created_at.desc'
         )
         .catch((error) => {
           console.error('Unable to load orders. Check the orders schema migration:', error);
@@ -1022,6 +728,8 @@ export default function App() {
       console.error(err);
       setIsLiveSupabase(false);
       if (!silent) showToast(COMMON_ERROR_MESSAGE, 'error');
+    } finally {
+      syncInFlightRef.current = false;
     }
   };
 
@@ -1052,7 +760,7 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         syncFromSupabaseRef.current(true);
       }
-    }, 30000);
+    }, 120000);
 
     return () => {
       window.removeEventListener('focus', handleFocusOrVisible);
@@ -1238,11 +946,10 @@ export default function App() {
       let usersList = dbUsers;
       if (supabase.isConfigured()) {
         const freshUsers = await supabase.request(
-          'app_users?select=id,username,password,role,shop_id&order=created_at.asc'
+          `app_users?select=id,username,password,role,shop_id&username=ilike.${encodeURIComponent(enteredUser)}&order=created_at.asc`
         );
         if (freshUsers) {
           usersList = freshUsers;
-          setDbUsers(freshUsers);
         }
       }
 
@@ -1417,7 +1124,7 @@ export default function App() {
     try {
       if (isLiveSupabase) {
         const updatedUsers = await supabase.request(
-          `app_users?id=eq.${encodeURIComponent(userId)}`,
+          `app_users?select=id&id=eq.${encodeURIComponent(userId)}`,
           {
             method: 'PATCH',
             body: JSON.stringify({
@@ -1486,7 +1193,7 @@ export default function App() {
       let updatedAt = updatedDate.toISOString();
       if (isLiveSupabase) {
         const updatedBills = await supabase.request(
-          `bills?id=eq.${encodeURIComponent(bill.id)}`,
+          `bills?select=created_at&id=eq.${encodeURIComponent(bill.id)}`,
           {
             method: 'PATCH',
             body: JSON.stringify({ created_at: updatedAt })
@@ -1523,7 +1230,7 @@ export default function App() {
     try {
       if (isLiveSupabase) {
         const deletedBills = await supabase.request(
-          `bills?id=eq.${encodeURIComponent(bill.id)}`,
+          `bills?select=id&id=eq.${encodeURIComponent(bill.id)}`,
           { method: 'DELETE' }
         );
         if (!deletedBills?.length) throw new Error('Bill was not deleted.');
@@ -2218,7 +1925,7 @@ export default function App() {
     setIsGeneratingBill(true);
     try {
       if (isLiveSupabase) {
-        const [insertedBill] = await supabase.request('bills', {
+        const [insertedBill] = await supabase.request('bills?select=id,bill_number,total_amount,created_at', {
           method: 'POST',
           body: JSON.stringify({
             bill_number: billNumber,
@@ -2730,7 +2437,7 @@ export default function App() {
         };
 
         if (isLiveSupabase) {
-          const [insertedBill] = await supabase.request('bills', {
+          const [insertedBill] = await supabase.request('bills?select=id,bill_number,total_amount,created_at', {
             method: 'POST',
             body: JSON.stringify({
               bill_number: billNumber,
@@ -3217,7 +2924,7 @@ export default function App() {
       let createdDueBill = null;
 
       if (isLiveSupabase) {
-        const [insertedBill] = await supabase.request('bills', {
+        const [insertedBill] = await supabase.request('bills?select=id,bill_number,total_amount,created_at', {
           method: 'POST',
           body: JSON.stringify({
             bill_number: billNumber,
@@ -4298,79 +4005,8 @@ export default function App() {
     return { startDate: analyticsStartDate, endDate: analyticsEndDate };
   }, [salesReportPeriod, analyticsDate, analyticsStartDate, analyticsEndDate]);
 
-  const analyticsTrendRange = useMemo(() => {
-    if (analyticsTrendPeriod === 'custom') {
-      return { startDate: analyticsTrendStartDate, endDate: analyticsTrendEndDate };
-    }
-    if (analyticsTrendPeriod === 'today') {
-      return { startDate: analyticsDate, endDate: analyticsDate };
-    }
-    const endDate = getLocalDateStr();
-    const startDate = new Date(`${endDate}T00:00:00`);
-    startDate.setDate(startDate.getDate() - Number(analyticsTrendPeriod) + 1);
-    return { startDate: getLocalDateStr(startDate), endDate };
-  }, [
-    analyticsTrendPeriod,
-    analyticsTrendStartDate,
-    analyticsTrendEndDate,
-    analyticsDate
-  ]);
-
-  const isSingleDayTrendRange =
-    Boolean(analyticsTrendRange.startDate) &&
-    analyticsTrendRange.startDate === analyticsTrendRange.endDate;
-  const requestedAnalyticsTrendGranularity =
-    analyticsTrendGranularity === 'hourly' && !isSingleDayTrendRange
-      ? 'daily'
-      : analyticsTrendGranularity;
-  const activeAnalyticsTrendGranularity =
-    requestedAnalyticsTrendGranularity === 'auto'
-      ? isSingleDayTrendRange
-        ? 'hourly'
-        : 'daily'
-      : requestedAnalyticsTrendGranularity;
-
-  const analyticsTrendBuckets = useMemo(() => {
-    const { startDate, endDate } = analyticsTrendRange;
-    if (!startDate || !endDate || startDate > endDate) return [];
-    if (activeAnalyticsTrendGranularity === 'hourly') {
-      return Array.from({ length: 24 }, (_, hour) => {
-        const hourLabel = String(hour).padStart(2, '0');
-        return `${startDate} ${hourLabel}:00`;
-      });
-    }
-
-    if (activeAnalyticsTrendGranularity === 'yearly') {
-      const startYear = Number(startDate.slice(0, 4));
-      const endYear = Number(endDate.slice(0, 4));
-      return Array.from({ length: endYear - startYear + 1 }, (_, index) =>
-        String(startYear + index)
-      );
-    }
-
-    if (activeAnalyticsTrendGranularity === 'monthly') {
-      const buckets = [];
-      const currentDate = new Date(`${startDate.slice(0, 7)}-01T00:00:00`);
-      const lastMonth = endDate.slice(0, 7);
-      while (getLocalDateStr(currentDate).slice(0, 7) <= lastMonth) {
-        buckets.push(getLocalDateStr(currentDate).slice(0, 7));
-        currentDate.setMonth(currentDate.getMonth() + 1);
-      }
-      return buckets;
-    }
-
-    const buckets = [];
-    const currentDate = new Date(`${startDate}T00:00:00`);
-    const lastDate = new Date(`${endDate}T00:00:00`);
-    while (currentDate <= lastDate) {
-      buckets.push(getLocalDateStr(currentDate));
-      currentDate.setDate(currentDate.getDate() + 1);
-    }
-    return buckets;
-  }, [analyticsTrendRange, activeAnalyticsTrendGranularity]);
-
   useEffect(() => {
-    if (!isAdminAuthenticated) return undefined;
+    if (!isAdminAuthenticated || activeRole !== 'admin' || adminTab !== 'analytics') return undefined;
 
     const { startDate, endDate } = analyticsRange;
     if (!startDate || !endDate) {
@@ -4414,10 +4050,7 @@ export default function App() {
         if (
           !result ||
           !Array.isArray(result.channelRows) ||
-          !Array.isArray(result.categoryRows) ||
           !Array.isArray(result.shopRows) ||
-          !Array.isArray(result.shopTrendRows) ||
-          !Array.isArray(result.categoryTrendRows) ||
           !Number.isFinite(result.totalOnlineSales)
         ) {
           throw new Error('The analytics function returned an invalid response.');
@@ -4443,83 +4076,9 @@ export default function App() {
     };
   }, [
     isAdminAuthenticated,
+    activeRole,
+    adminTab,
     analyticsRange,
-    effectiveAnalyticsShopId,
-    isShopAdmin,
-    currentLoggedInUser?.shop_id,
-    supabase
-  ]);
-
-  useEffect(() => {
-    if (!isAdminAuthenticated) return undefined;
-
-    const { startDate, endDate } = analyticsTrendRange;
-    if (!startDate || !endDate || startDate > endDate) {
-      setAnalyticsTrendData(createEmptyAnalyticsTrendData());
-      setAnalyticsTrendError('Select a valid date range for the sales charts.');
-      setAnalyticsTrendLoading(false);
-      return undefined;
-    }
-    if (!supabase.isConfigured()) {
-      setAnalyticsTrendData(createEmptyAnalyticsTrendData());
-      setAnalyticsTrendError('Configure Supabase to load sales trends.');
-      setAnalyticsTrendLoading(false);
-      return undefined;
-    }
-
-    let isCurrentRequest = true;
-    const loadAnalyticsTrends = async () => {
-      setAnalyticsTrendLoading(true);
-      setAnalyticsTrendError('');
-      try {
-        const selectedShopId =
-          effectiveAnalyticsShopId && effectiveAnalyticsShopId !== 'ALL'
-            ? effectiveAnalyticsShopId
-            : null;
-        const result = await supabase.request('rpc/get_sales_analytics', {
-          method: 'POST',
-          body: JSON.stringify({
-            p_start_date: startDate,
-            p_end_date: endDate,
-            p_shop_id: selectedShopId,
-            p_visible_shop_id: isShopAdmin ? currentLoggedInUser?.shop_id || null : null,
-            p_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-          })
-        });
-        if (
-          !result ||
-          !Array.isArray(result.shopTrendRows) ||
-          !Array.isArray(result.categoryTrendRows)
-        ) {
-          throw new Error('The analytics function returned invalid trend data.');
-        }
-        if (isCurrentRequest) {
-          setAnalyticsTrendData({
-            shopTrendRows: result.shopTrendRows,
-            categoryTrendRows: result.categoryTrendRows
-          });
-        }
-      } catch (err) {
-        console.error('Failed to load sales trends:', err);
-        if (isCurrentRequest) {
-          setAnalyticsTrendData(createEmptyAnalyticsTrendData());
-          const message = err instanceof Error ? err.message : String(err);
-          setAnalyticsTrendError(
-            `Unable to load sales trends: ${message}. Ensure get_sales_analytics is installed using supabase_sales_analytics_function.sql.`
-          );
-        }
-      } finally {
-        if (isCurrentRequest) setAnalyticsTrendLoading(false);
-      }
-    };
-
-    loadAnalyticsTrends();
-    return () => {
-      isCurrentRequest = false;
-    };
-  }, [
-    isAdminAuthenticated,
-    analyticsTrendRange,
     effectiveAnalyticsShopId,
     isShopAdmin,
     currentLoggedInUser?.shop_id,
@@ -7799,90 +7358,6 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="rounded-2xl border border-purple-100 bg-white p-5 space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <h3 className="font-bold text-purple-950 text-base">Sales by Shop and Category</h3>
-                    <p className="text-xs text-slate-500">
-                      Charts use their own date range; summary cards retain the selected reporting period.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <label className="flex items-center gap-2 rounded-xl border border-purple-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600">
-                      <span>Chart range</span>
-                      <select
-                        aria-label="Sales chart date range"
-                        value={analyticsTrendPeriod}
-                        onChange={(event) => setAnalyticsTrendPeriod(event.target.value)}
-                        className="bg-transparent font-semibold text-purple-950 focus:outline-none"
-                      >
-                        <option value="today">Selected day</option>
-                        <option value="7">Last 7 days</option>
-                        <option value="30">Last 30 days</option>
-                        <option value="90">Last 90 days</option>
-                        <option value="365">Last 365 days</option>
-                        <option value="custom">Custom range</option>
-                      </select>
-                    </label>
-                    {analyticsTrendPeriod === 'custom' && (
-                      <>
-                        <input
-                          type="date"
-                          aria-label="Sales chart start date"
-                          value={analyticsTrendStartDate}
-                          max={analyticsTrendEndDate}
-                          onChange={(event) => setAnalyticsTrendStartDate(event.target.value)}
-                          className="rounded-xl border border-purple-200 bg-white px-3 py-2 text-xs font-semibold text-purple-950"
-                        />
-                        <input
-                          type="date"
-                          aria-label="Sales chart end date"
-                          value={analyticsTrendEndDate}
-                          min={analyticsTrendStartDate}
-                          onChange={(event) => setAnalyticsTrendEndDate(event.target.value)}
-                          className="rounded-xl border border-purple-200 bg-white px-3 py-2 text-xs font-semibold text-purple-950"
-                        />
-                      </>
-                    )}
-                    <label className="flex items-center gap-2 rounded-xl border border-purple-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600">
-                      <span>View by</span>
-                      <select
-                        aria-label="Sales chart time grouping"
-                        value={requestedAnalyticsTrendGranularity}
-                        onChange={(event) => setAnalyticsTrendGranularity(event.target.value)}
-                        className="bg-transparent font-semibold text-purple-950 focus:outline-none"
-                      >
-                        <option value="auto">Auto</option>
-                        <option value="hourly" disabled={!isSingleDayTrendRange}>
-                          Hourly (single day)
-                        </option>
-                        <option value="daily">Daily</option>
-                        <option value="monthly">Monthly</option>
-                        <option value="yearly">Yearly</option>
-                      </select>
-                    </label>
-                  </div>
-                </div>
-                {analyticsTrendLoading && (
-                  <p role="status" className="text-xs font-medium text-slate-500">
-                    Updating sales charts…
-                  </p>
-                )}
-                {analyticsTrendError && (
-                  <p role="alert" className="rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-800">
-                    {analyticsTrendError}
-                  </p>
-                )}
-                <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-                  <ShopSalesTrendChart
-                    rows={analyticsTrendData.shopTrendRows}
-                    buckets={analyticsTrendBuckets}
-                    granularity={activeAnalyticsTrendGranularity}
-                  />
-                  <CategorySalesPieChart rows={analyticsTrendData.categoryTrendRows} />
-                </div>
-              </div>
-
               {/* Super Admin: Shop-Wise Sales & Total Combined Sales Summary Table */}
               {isAdmin && shops.length > 0 && (
                 <div className="bg-white border border-purple-100 shadow-xs rounded-2xl overflow-hidden">
@@ -7963,106 +7438,6 @@ export default function App() {
                   </div>
                 </div>
               )}
-
-              {/* Category Breakdown Table */}
-              <div className="bg-white border border-purple-100 shadow-xs rounded-2xl overflow-hidden">
-                <div className="p-5 border-b border-purple-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <div>
-                    <h3 className="font-bold text-purple-950 text-base">
-                      Category-Wise Sales
-                    </h3>
-                    <p className="mt-1 text-xs text-slate-500">
-                      Order payments are assigned to their category on the bill date; totals and
-                      expenses use the amount received.
-                    </p>
-                  </div>
-                </div>
-
-                <div>
-                  <table className="responsive-stack-table w-full text-left border-collapse">
-                    <thead>
-                      <tr className="bg-[#FAF8F5] border-b border-purple-100 text-xs uppercase tracking-wider text-slate-500">
-                        <th className="py-3.5 px-5">Category</th>
-                        <th className="py-3.5 px-4 text-right">Units Sold</th>
-                        <th className="py-3.5 px-4 text-right">Total Category Value</th>
-                        {!isAllShopsAnalyticsSelected && (
-                          <>
-                            <th className="py-3.5 px-4 text-center">Expense %</th>
-                            <th className="py-3.5 px-5 text-right bg-purple-100/70 text-purple-900">
-                              Highlighted Expense Amount
-                            </th>
-                            <th className="py-3.5 px-5 text-right">Net Balance</th>
-                          </>
-                        )}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-purple-50 text-sm">
-                      {analyticsData.categoryRows.length === 0 ? (
-                        <tr>
-                          <td
-                            colSpan={isAllShopsAnalyticsSelected ? 3 : 6}
-                            className="py-8 text-center text-slate-400 text-xs"
-                          >
-                            No categories or sales recorded yet.
-                          </td>
-                        </tr>
-                      ) : (
-                        analyticsData.categoryRows.map((row) => (
-                          <tr key={row.categoryName} className="hover:bg-[#FAF8F5]/80">
-                            <td data-label="Category" className="py-4 px-5 font-semibold text-slate-900">
-                              {row.categoryName}
-                            </td>
-                            <td data-label="Units Sold" className="py-4 px-4 text-right text-slate-600">
-                              {row.unitsSold}
-                            </td>
-                            <td data-label="Total Category Sale" className="py-4 px-4 text-right font-bold text-slate-900">
-                              ₹{row.totalSales.toFixed(2)}
-                            </td>
-                            {!isAllShopsAnalyticsSelected && (
-                              <>
-                                <td data-label="Expense %" className="py-4 px-4">
-                                  {row.categoryId && (isAdmin || isShopAdmin) ? (
-                                    <div className="flex items-center justify-center gap-1">
-                                      <input
-                                        type="number"
-                                        step="0.5"
-                                        min="0"
-                                        max="100"
-                                        value={row.expensePercentage}
-                                        onChange={(e) =>
-                                          handleUpdateCategoryExpense(
-                                            row.categoryId,
-                                            e.target.value,
-                                            effectiveAnalyticsShopId
-                                          )
-                                        }
-                                        className="w-20 bg-[#FAF8F5] border border-purple-200 rounded-lg px-2.5 py-1 text-center text-sm font-bold text-purple-800 focus:outline-none focus:border-purple-600 focus:bg-white"
-                                      />
-                                      <span className="text-slate-400 text-xs">%</span>
-                                    </div>
-                                  ) : (
-                                    <span className="text-slate-700 font-semibold text-xs block text-center">
-                                      {row.expensePercentage}%
-                                    </span>
-                                  )}
-                                </td>
-                                <td data-label="Highlighted Expense Amount" className="py-4 px-5 text-right bg-purple-50/90 border-x border-purple-200/70">
-                                  <span className="inline-flex items-center px-3 py-1 rounded-lg bg-purple-600 text-white font-bold shadow-xs">
-                                    ₹{row.expenseAmount.toFixed(2)}
-                                  </span>
-                                </td>
-                                <td data-label="Net Balance" className="py-4 px-5 text-right font-semibold text-slate-800">
-                                  ₹{row.netAfterExpense.toFixed(2)}
-                                </td>
-                              </>
-                            )}
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
             </div>
           )}
 
