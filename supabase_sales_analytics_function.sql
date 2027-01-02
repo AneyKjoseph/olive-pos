@@ -25,8 +25,7 @@ BEGIN
       b.upi_amount,
       b.payment_method,
       b.sales_channel,
-      b.shop_id,
-      b.created_at
+      b.shop_id
     FROM public.bills AS b
     WHERE b.created_at >= (p_start_date::TIMESTAMP AT TIME ZONE p_timezone)
       AND b.created_at < ((p_end_date + 1)::TIMESTAMP AT TIME ZONE p_timezone)
@@ -39,8 +38,7 @@ BEGIN
       b.upi_amount,
       b.payment_method,
       b.sales_channel,
-      b.shop_id,
-      b.created_at
+      b.shop_id
     FROM period_bills AS b
     WHERE p_shop_id IS NULL OR b.shop_id = p_shop_id
   ),
@@ -48,12 +46,7 @@ BEGIN
     SELECT
       b.id,
       b.total_amount,
-      b.cash_amount,
-      b.upi_amount,
       b.payment_method,
-      b.sales_channel,
-      b.shop_id,
-      b.created_at,
       CASE
         WHEN b.sales_channel IN ('zomato', 'swiggy') THEN 0
         WHEN COALESCE(b.cash_amount, 0) > 0 OR COALESCE(b.upi_amount, 0) > 0
@@ -93,16 +86,7 @@ BEGIN
   ),
   category_lines AS (
     SELECT
-      b.shop_id,
-      CASE
-        WHEN p_start_date = p_end_date
-          THEN DATE_TRUNC('hour', b.created_at AT TIME ZONE p_timezone)
-        ELSE DATE_TRUNC('day', b.created_at AT TIME ZONE p_timezone)
-      END AS bucket_at,
-      resolved_category.category_name,
-      matched_category.id AS category_id,
       COALESCE(bi.subtotal, 0) AS subtotal,
-      COALESCE(bi.quantity, 0) AS quantity,
       COALESCE(matched_category.effective_expense_percentage, 0) AS expense_percentage
     FROM selected_bills AS b
     JOIN public.bill_items AS bi ON bi.bill_id = b.id
@@ -135,7 +119,6 @@ BEGIN
     ) AS resolved_category
     LEFT JOIN LATERAL (
       SELECT
-        c.id,
         COALESCE(sce.expense_percentage, c.expense_percentage, 0) AS effective_expense_percentage
       FROM public.categories AS c
       LEFT JOIN public.shop_category_expenses AS sce
@@ -148,57 +131,9 @@ BEGIN
   ),
   category_sales AS (
     SELECT
-      category_id,
-      category_name,
       SUM(subtotal) AS total_sales,
-      SUM(quantity)::INTEGER AS units_sold,
       SUM(subtotal * expense_percentage / 100) AS expense_amount
     FROM category_lines
-    GROUP BY category_id, category_name
-  ),
-  category_rows AS (
-    SELECT
-      sales.category_id,
-      sales.category_name,
-      CASE
-        WHEN p_shop_id IS NULL AND sales.total_sales > 0
-          THEN ROUND(sales.expense_amount / sales.total_sales * 100, 2)
-        ELSE COALESCE(
-          shop_expense.expense_percentage,
-          category.expense_percentage,
-          0
-        )
-      END AS expense_percentage,
-      sales.total_sales,
-      sales.units_sold,
-      sales.expense_amount,
-      sales.total_sales - sales.expense_amount AS net_after_expense
-    FROM category_sales AS sales
-    LEFT JOIN public.categories AS category ON category.id = sales.category_id
-    LEFT JOIN public.shop_category_expenses AS shop_expense
-      ON shop_expense.category_id = sales.category_id
-      AND shop_expense.shop_id = p_shop_id
-
-    UNION ALL
-
-    SELECT
-      category.id AS category_id,
-      category.name AS category_name,
-      COALESCE(shop_expense.expense_percentage, category.expense_percentage, 0)
-        AS expense_percentage,
-      0 AS total_sales,
-      0 AS units_sold,
-      0 AS expense_amount,
-      0 AS net_after_expense
-    FROM public.categories AS category
-    LEFT JOIN public.shop_category_expenses AS shop_expense
-      ON shop_expense.category_id = category.id
-      AND shop_expense.shop_id = p_shop_id
-    WHERE NOT EXISTS (
-      SELECT 1
-      FROM category_sales AS sales
-      WHERE sales.category_name = category.name
-    )
   ),
   shop_rows AS (
     SELECT
@@ -226,22 +161,15 @@ BEGIN
             THEN COALESCE(b.total_amount, 0)
           ELSE 0
         END
-      ), 0) AS upi_sales,
-      COALESCE(stock.total_stock_units, 0) AS total_stock_units
+      ), 0) AS upi_sales
     FROM public.shops AS shop
     LEFT JOIN period_bills AS b ON b.shop_id = shop.id
-    LEFT JOIN LATERAL (
-      SELECT SUM(ss.stock) AS total_stock_units
-      FROM public.shop_stocks AS ss
-      WHERE ss.shop_id = shop.id
-    ) AS stock ON TRUE
     WHERE p_visible_shop_id IS NULL OR shop.id = p_visible_shop_id
     GROUP BY
       shop.id,
       shop.name,
       shop.sales_profile_name,
-      shop.location,
-      stock.total_stock_units
+      shop.location
   ),
   shop_totals AS (
     SELECT
@@ -249,49 +177,6 @@ BEGIN
       COALESCE(SUM(cash_sales), 0) AS cash_sales,
       COALESCE(SUM(upi_sales), 0) AS upi_sales
     FROM shop_rows
-  ),
-  shop_trend_rows AS (
-    SELECT
-      bills.bucket_at,
-      TO_CHAR(
-        bills.bucket_at,
-        CASE
-          WHEN p_start_date = p_end_date THEN 'YYYY-MM-DD HH24:MI'
-          ELSE 'YYYY-MM-DD'
-        END
-      ) AS bucket,
-      bills.shop_id,
-      COALESCE(shop.name, 'Unassigned shop') AS shop_name,
-      SUM(bills.total_amount) AS total_sales
-    FROM (
-      SELECT
-        b.shop_id,
-        b.total_amount,
-        CASE
-          WHEN p_start_date = p_end_date
-            THEN DATE_TRUNC('hour', b.created_at AT TIME ZONE p_timezone)
-          ELSE DATE_TRUNC('day', b.created_at AT TIME ZONE p_timezone)
-        END AS bucket_at
-      FROM selected_bills AS b
-    ) AS bills
-    LEFT JOIN public.shops AS shop ON shop.id = bills.shop_id
-    GROUP BY bills.bucket_at, bills.shop_id, shop.name
-  ),
-  category_trend_rows AS (
-    SELECT
-      bucket_at,
-      TO_CHAR(
-        bucket_at,
-        CASE
-          WHEN p_start_date = p_end_date THEN 'YYYY-MM-DD HH24:MI'
-          ELSE 'YYYY-MM-DD'
-        END
-      ) AS bucket,
-      category_id,
-      category_name,
-      SUM(subtotal) AS total_sales
-    FROM category_lines
-    GROUP BY bucket_at, category_id, category_name
   )
   SELECT jsonb_build_object(
     'filteredBillCount', (SELECT COUNT(*)::INTEGER FROM selected_bills),
@@ -304,18 +189,6 @@ BEGIN
       ) ORDER BY id)
       FROM channel_rows
     ), '[]'::JSONB),
-    'categoryRows', COALESCE((
-      SELECT jsonb_agg(jsonb_build_object(
-        'categoryId', category_id,
-        'categoryName', category_name,
-        'expensePercentage', expense_percentage,
-        'totalSales', total_sales,
-        'unitsSold', units_sold,
-        'expenseAmount', expense_amount,
-        'netAfterExpense', net_after_expense
-      ) ORDER BY category_name)
-      FROM category_rows
-    ), '[]'::JSONB),
     'shopRows', COALESCE((
       SELECT jsonb_agg(jsonb_build_object(
         'shopId', shop_id,
@@ -325,28 +198,9 @@ BEGIN
         'billCount', bill_count,
         'totalSales', total_sales,
         'cashSales', cash_sales,
-        'upiSales', upi_sales,
-        'totalStockUnits', total_stock_units
+        'upiSales', upi_sales
       ) ORDER BY shop_name)
       FROM shop_rows
-    ), '[]'::JSONB),
-    'shopTrendRows', COALESCE((
-      SELECT jsonb_agg(jsonb_build_object(
-        'bucket', bucket,
-        'shopId', shop_id,
-        'shopName', shop_name,
-        'totalSales', total_sales
-      ) ORDER BY bucket_at, shop_name)
-      FROM shop_trend_rows
-    ), '[]'::JSONB),
-    'categoryTrendRows', COALESCE((
-      SELECT jsonb_agg(jsonb_build_object(
-        'bucket', bucket,
-        'categoryId', category_id,
-        'categoryName', category_name,
-        'totalSales', total_sales
-      ) ORDER BY bucket_at, category_name)
-      FROM category_trend_rows
     ), '[]'::JSONB),
     'allShopsCombinedSales', (SELECT total_sales FROM shop_totals),
     'allShopsCombinedCash', (SELECT cash_sales FROM shop_totals),
@@ -371,9 +225,6 @@ BEGIN
     ), 0),
     'grandNetRevenue', COALESCE((
       SELECT SUM(total_sales - expense_amount) FROM category_sales
-    ), 0),
-    'totalAllShopsStock', COALESCE((
-      SELECT SUM(stock) FROM public.shop_stocks
     ), 0)
   )
   INTO result;
